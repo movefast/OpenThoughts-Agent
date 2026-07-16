@@ -597,6 +597,38 @@ def create_parser() -> argparse.ArgumentParser:
              "silently running baked harbor. Default: unset = use whatever commit the image baked.",
     )
     # ----------------------------------------------------------------------- #
+    # Literal-token capture + controller ingress (opencode RL literal bridge).  #
+    # OFF by default -> forwarded to NOTHING, so run_rl.py takes the byte-       #
+    # identical no-proxy path and the pod env is unchanged.                      #
+    # ----------------------------------------------------------------------- #
+    parser.add_argument(
+        "--record_literal", "--record-literal", dest="record_literal",
+        action="store_true", default=False,
+        help="Co-locate harbor's RecordProxy in front of the served vLLM on the rank-0 "
+             "pod so agent completions are captured to a shared literal.jsonl (per-turn "
+             "token_ids + logprobs). Publishes OTAGENT_LITERAL_LOG_PATH for the in-loop "
+             "MarinSkyRL correlation glue. Required for the opencode literal bridge. "
+             "Default off = no proxy, byte-identical launch.",
+    )
+    parser.add_argument(
+        "--ingress_mode", "--ingress-mode", dest="ingress_mode",
+        choices=("direct", "controller"), default="direct",
+        help="How the (external Daytona) agent reaches the served vLLM. 'direct' (default) "
+             "= the agent hits the routable head-node vLLM port directly (today's behavior). "
+             "'controller' = register the co-located upstream (RecordProxy under "
+             "--record_literal, else raw vLLM) with the iris controller under "
+             "ENDPOINT_ACCESS_LINK, mint a scoped capability token, and route the agent "
+             "through the /proxy/t/<token>/... capability URL. Required with --record_literal "
+             "so the proxy sits on the served path the sandbox actually uses.",
+    )
+    parser.add_argument(
+        "--ingress-host", "--ingress_host", dest="ingress_host",
+        default=os.environ.get("OTAGENT_INGRESS_HOST"),
+        help="Public controller-ingress host (e.g. iris.oa.dev) used to build the "
+             "capability api_base under --ingress_mode controller. Defaults to "
+             "$OTAGENT_INGRESS_HOST.",
+    )
+    # ----------------------------------------------------------------------- #
     # MarinSkyRL runtime-knob flags (deslop stage 3). Each promotes a live      #
     # SKYRL_* runtime env var to a first-class CLI flag. ALL default to None    #
     # ("unspecified") so an all-defaults launch injects NOTHING and the pod env #
@@ -902,6 +934,18 @@ def build_task_command(args: argparse.Namespace) -> List[str]:
         train_cmd.extend(["--val_data", args.val_data])
     for override in (args.skyrl_override or []):
         train_cmd.extend(["--skyrl_override", override])
+
+    # Literal-token capture + controller ingress (opencode RL literal bridge). Forwarded to
+    # run_rl.py, which — on rank 0, before launching the SkyRL driver — co-locates the
+    # RecordProxy in front of the served vLLM and (in controller mode) registers it with the
+    # iris controller + points the agent's OPENAI_BASE_URL at the capability URL. All OFF by
+    # default -> nothing forwarded -> run_rl.py's launch path is byte-identical.
+    if getattr(args, "record_literal", False):
+        train_cmd.append("--record_literal")
+    if getattr(args, "ingress_mode", "direct") and args.ingress_mode != "direct":
+        train_cmd.extend(["--ingress_mode", args.ingress_mode])
+        if args.ingress_host:
+            train_cmd.extend(["--ingress-host", args.ingress_host])
 
     # Durable Harbor rollout artifacts. The config default (trials_dir: null) resolves to a
     # node-local path on the rank-0 pod (/app/experiments/<run>/trace_jobs); point

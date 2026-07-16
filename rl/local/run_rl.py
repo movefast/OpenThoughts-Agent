@@ -82,6 +82,13 @@ class LocalRLConfig:
     master_port: int = 12345
     skyrl_overrides: List[str] = field(default_factory=list)
     dry_run: bool = False
+    # Literal-token capture + controller ingress (opencode RL literal bridge). All
+    # default-off so the driver launch is byte-identical to today when unset. On the
+    # iris path the launcher forwards these from --record_literal / --ingress_mode /
+    # --ingress-host. See _run_driver.
+    record_literal: bool = False
+    ingress_mode: str = "direct"  # "direct" | "controller"
+    ingress_host: Optional[str] = None
     # Auto-derived
     tensor_parallel_size: int = 1
 
@@ -329,7 +336,7 @@ class LocalRLRunner:
         if external_ray:
             print(f"\nAttaching to external Ray cluster at {os.environ['RAY_ADDRESS']} "
                   f"(num_nodes={self.config.num_nodes}, gpus_per_node={self._gpus_per_node()})")
-            return self._run_skyrl(entrypoint, hydra_args)
+            return self._run_driver(entrypoint, hydra_args)
 
         try:
             import ray
@@ -351,10 +358,115 @@ class LocalRLRunner:
         print(f"Ray cluster ready at {os.environ['RAY_ADDRESS']}")
 
         try:
-            return self._run_skyrl(entrypoint, hydra_args)
+            return self._run_driver(entrypoint, hydra_args)
         finally:
             ray.shutdown()
             self._ray_started = False
+
+    def _run_driver(self, entrypoint: str, hydra_args: List[str]) -> int:
+        """Launch the SkyRL driver, optionally behind a co-located RecordProxy.
+
+        Default (``record_literal`` off): calls :meth:`_run_skyrl` directly — the launch
+        is byte-identical to before (no proxy, no env mutation). This is the iris port of
+        the SLURM ``RLJobRunner`` literal wiring (hpc/rl_launch_utils.py:1792-1936).
+
+        ``record_literal`` on: co-locate harbor's ``RecordProxy`` in front of the served
+        vLLM (localhost:8000) via :func:`maybe_serve_literal_proxy`, which ALSO publishes
+        ``OTAGENT_LITERAL_LOG_PATH`` (the shared log the MarinSkyRL correlation glue reads)
+        for the whole run. The proxy binds ``0.0.0.0`` so an off-cluster Daytona sandbox
+        can reach it at the pod's routable ``IRIS_ADVERTISE_HOST``. Then route the agent:
+
+        - ``ingress_mode == "controller"``: register the co-located proxy port with the
+          iris controller under ``ENDPOINT_ACCESS_LINK``, mint a scoped capability token,
+          and point the agent's ``OPENAI_BASE_URL`` (what opencode bakes into its
+          ``opencode.json`` provider baseURL) at the ``/proxy/t/<token>/.../v1`` capability
+          URL — so opencode↔vLLM traffic flows THROUGH the proxy and is captured.
+        - ``ingress_mode == "direct"``: point ``OPENAI_BASE_URL`` at the proxy on the pod's
+          routable host directly (for a cluster whose task port is externally reachable).
+
+        The proxy + controller registration are held open for the whole SkyRL run and torn
+        down on exit. Requires an in-cluster iris task for controller mode (rank-0 driver).
+        """
+        if not self.config.record_literal:
+            return self._run_skyrl(entrypoint, hydra_args)
+
+        from hpc.literal_proxy_utils import (
+            DEFAULT_LITERAL_PROXY_PORT,
+            maybe_serve_literal_proxy,
+        )
+
+        _RL_VLLM_LOCAL = "http://localhost:8000/v1"
+        # host=0.0.0.0: the RecordProxy must be reachable from an off-node/off-cluster
+        # client (the Daytona sandbox via controller ingress), not just loopback.
+        with maybe_serve_literal_proxy(
+            self.config.record_literal,
+            _RL_VLLM_LOCAL,
+            experiments_dir=self.config.experiments_dir,
+            job_name=self.config.job_name,
+            host="0.0.0.0",
+        ):
+            if self.config.ingress_mode == "controller":
+                from hpc.ingress_utils import (
+                    capability_api_base,
+                    controller_registration_plan,
+                    inject_ingress_agent_key,
+                    register_controller_endpoint,
+                )
+
+                if not self.config.ingress_host:
+                    raise ValueError(
+                        "--ingress_mode controller requires --ingress-host "
+                        "(the public controller-ingress host, e.g. iris.oa.dev)."
+                    )
+                endpoint_name, register_address = controller_registration_plan(
+                    self.config.job_name,
+                    record_literal=self.config.record_literal,
+                    proxy_port=DEFAULT_LITERAL_PROXY_PORT,
+                )
+                registration = register_controller_endpoint(
+                    endpoint_name, register_address
+                )
+                try:
+                    # Mint the capability api_base AFTER register (the mint resolves
+                    # the just-registered endpoint). opencode reads OPENAI_BASE_URL;
+                    # HARBOR_MODEL_ENDPOINT is set for parity with the SLURM path
+                    # (harbor Chat agents / terminus read it).
+                    api_base = capability_api_base(
+                        self.config.ingress_host, endpoint_name
+                    )
+                    os.environ["OPENAI_BASE_URL"] = api_base
+                    os.environ["HARBOR_MODEL_ENDPOINT"] = api_base
+                    injected = inject_ingress_agent_key()
+                    print(
+                        f"[run_rl] ingress_mode=controller record_literal="
+                        f"{self.config.record_literal}: registered {endpoint_name} -> "
+                        f"{register_address} (id={registration.endpoint_id}); "
+                        f"OPENAI_BASE_URL=/proxy/t/<token>/{endpoint_name}/v1 "
+                        f"(dummy key injected={injected})",
+                        flush=True,
+                    )
+                    return self._run_skyrl(entrypoint, hydra_args)
+                finally:
+                    registration.close()
+            else:
+                # direct: the agent reaches the co-located proxy at the pod's routable
+                # host (mirrors how the raw vLLM port is reached directly today).
+                from hpc.ingress_utils import (
+                    controller_upstream_address,
+                    inject_ingress_agent_key,
+                )
+
+                proxy_base = (
+                    controller_upstream_address(DEFAULT_LITERAL_PROXY_PORT) + "/v1"
+                )
+                os.environ["OPENAI_BASE_URL"] = proxy_base
+                os.environ["HARBOR_MODEL_ENDPOINT"] = proxy_base
+                inject_ingress_agent_key()
+                print(
+                    f"[run_rl] record_literal (direct): OPENAI_BASE_URL={proxy_base}",
+                    flush=True,
+                )
+                return self._run_skyrl(entrypoint, hydra_args)
 
     def _run_skyrl(self, entrypoint: str, hydra_args: List[str]) -> int:
         """Execute SkyRL training."""
@@ -544,6 +656,26 @@ def create_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--dry-run", dest="dry_run", action="store_true", help=argparse.SUPPRESS)
 
+    # Literal-token capture + controller ingress (opencode RL literal bridge). All
+    # default-off -> the driver launch is byte-identical when unset. Forwarded by the
+    # iris launcher (rl/cloud/launch_rl_iris.py). See LocalRLRunner._run_driver.
+    parser.add_argument(
+        "--record_literal", "--record-literal", dest="record_literal",
+        action="store_true", default=False,
+        help="Co-locate harbor's RecordProxy in front of the served vLLM and publish "
+             "OTAGENT_LITERAL_LOG_PATH for the MarinSkyRL correlation glue.",
+    )
+    parser.add_argument(
+        "--ingress_mode", "--ingress-mode", dest="ingress_mode",
+        choices=("direct", "controller"), default="direct",
+        help="'direct' (default) or 'controller' (register the co-located upstream with "
+             "the iris controller + route the agent through a capability URL).",
+    )
+    parser.add_argument(
+        "--ingress-host", "--ingress_host", dest="ingress_host", default=None,
+        help="Public controller-ingress host for --ingress_mode controller.",
+    )
+
     return parser
 
 
@@ -574,6 +706,9 @@ def main() -> None:
         master_port=args.master_port,
         skyrl_overrides=skyrl_overrides,
         dry_run=args.dry_run,
+        record_literal=args.record_literal,
+        ingress_mode=args.ingress_mode,
+        ingress_host=args.ingress_host,
     )
 
     runner = LocalRLRunner(config)
