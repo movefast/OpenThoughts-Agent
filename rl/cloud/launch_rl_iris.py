@@ -585,6 +585,17 @@ def create_parser() -> argparse.ArgumentParser:
              "image rebuild (deps are baked, but skyrl-train is an editable git clone, so "
              "a checkout is live). Default: unset = use whatever commit the image baked.",
     )
+    parser.add_argument(
+        "--harbor-ref", "--harbor_ref", dest="harbor_ref", default=None,
+        help="If set, `uv pip install --no-deps --force-reinstall` harbor from "
+             "git+https://github.com/marin-community/harbor.git@<ref> into the RL venv "
+             "BEFORE running, so the pod runs a harbor commit/branch NEWER than the one "
+             "baked into the image WITHOUT a ~40-min kaniko rebuild (harbor is pure-python, "
+             "installed non-editable, so a --force-reinstall from git is the lightweight "
+             "analog of --skyrl-ref). The install + a hard `import harbor.literal.rollout_build` "
+             "check run under `set -e` so a failed/stale harbor kills the job LOUD rather than "
+             "silently running baked harbor. Default: unset = use whatever commit the image baked.",
+    )
     # ----------------------------------------------------------------------- #
     # MarinSkyRL runtime-knob flags (deslop stage 3). Each promotes a live      #
     # SKYRL_* runtime env var to a first-class CLI flag. ALL default to None    #
@@ -1001,6 +1012,29 @@ def build_task_command(args: argparse.Namespace) -> List[str]:
             f"find {shlex.quote(SKYRL_HOME)}/skyrl-train -name __pycache__ -type d -prune -exec rm -rf {{}} + 2>/dev/null || true; "
             f"echo \"[rl-iris] MarinSkyRL now at $(git -C {shlex.quote(SKYRL_HOME)} rev-parse HEAD)\"; "
         )
+    # Optional: reinstall harbor at a newer/pinned commit BEFORE running. Harbor is
+    # baked NON-editable into the RL venv (Dockerfile `uv pip install "harbor @ git+…"`),
+    # so unlike --skyrl-ref there is no editable clone to `git checkout`; the lightweight
+    # analog is a `--force-reinstall --no-deps` from git (harbor is pure-python -> no
+    # compile, ~1 min, rides the /app sync -> no image rebuild). --no-deps so only the
+    # harbor source swaps (its resolved deps stay the baked known-good set). Under `set -e`
+    # + a hard `import harbor.literal.rollout_build` check: a failed reinstall or a stale
+    # baked harbor (missing the branch module) KILLS the job loud, never silently no-ops
+    # (the false-negative smoke risk the literal-bridge glue lazy-import would otherwise hide).
+    harbor_refresh = ""
+    if args.harbor_ref:
+        hspec = (
+            "harbor[daytona] @ git+https://github.com/marin-community/harbor.git@"
+            f"{args.harbor_ref}"
+        )
+        harbor_refresh = (
+            f"uv pip install --python {shlex.quote(RL_PYTHON)} --no-deps "
+            f"--force-reinstall {shlex.quote(hspec)}; "
+            f"{RL_PYTHON} -c \"import harbor, importlib.metadata as m; "
+            f"print('[rl-iris] harbor now', m.version('harbor'))\"; "
+            f"{RL_PYTHON} -c \"import harbor.literal.rollout_build; "
+            f"print('[rl-iris] harbor.literal.rollout_build import OK')\"; "
+        )
     ctrl = shlex.join(controller_cmd)
     # TileLang JIT-cache warm-start shim (Fix A) — GDN/FlashQLA runs only.
     # SKYRL_GDN_FLASHQLA=1 lazily JIT-compiles the FlashQLA GatedDeltaNet TileLang
@@ -1048,6 +1082,7 @@ def build_task_command(args: argparse.Namespace) -> List[str]:
     bash = (
         f"set -e; cd {APP_DIR}; "
         f"{skyrl_refresh}"
+        f"{harbor_refresh}"
         f"export SKYRL_HOME={shlex.quote(SKYRL_HOME)}; "
         f"export PYTHONPATH={shlex.quote(pythonpath)}:${{PYTHONPATH:-}}; "
         f"export VLLM_USE_V1=1; "
