@@ -1135,14 +1135,34 @@ def build_task_command(args: argparse.Namespace) -> List[str]:
     iris_refresh = ""
     if getattr(args, "ingress_mode", "direct") == "controller":
         ispec = getattr(args, "iris_ref", None) or DEFAULT_IRIS_VERSION
+        # GAP E#2 ROOT CAUSE + FIX (opencode-rl-literal-interceptor): the marin-iris
+        # `uv pip install` below re-solves the env and DOWNGRADES botocore (1.43.36 ->
+        # 1.43.0). rl_env_constraints.txt deliberately leaves the boto cluster UNPINNED
+        # (aiobotocore==3.7.0 wants botocore<1.43.1 while the good image runs
+        # botocore==1.43.36 — an internally-inconsistent pair a single uv solve can't
+        # reproduce; the image reached it SEQUENTIALLY). The downgrade breaks
+        # boto3/s3transfer's `from botocore.docs.utils import DocumentModifiedShape`,
+        # which accelerate imports transitively -> surfaces as a MASKED "accelerate
+        # circular import" at main_base:7 (main_tbench subprocess), killing every
+        # controller-ingress RL smoke while prod (direct mode, no marin-iris install)
+        # dodges it. Fix: snapshot the baked boto-cluster pins BEFORE the install and
+        # force-restore them (--no-deps, no re-solve) AFTER, recreating the good image's
+        # sequential state. Belt-and-suspenders: assert DocumentModifiedShape imports.
         iris_refresh = (
+            f"_BOTO_BAKED=$({RL_PYTHON} -m pip freeze 2>/dev/null | "
+            f"grep -iE '^(botocore|boto3|s3transfer|awscli)==' | tr '\\n' ' ' || true); "
             f"uv pip install --python {shlex.quote(RL_PYTHON)} "
             f"--constraint {shlex.quote(RL_ENV_CONSTRAINTS)} {shlex.quote(ispec)}; "
+            f"if [ -n \"$_BOTO_BAKED\" ]; then uv pip install --python "
+            f"{shlex.quote(RL_PYTHON)} --no-deps $_BOTO_BAKED; fi; "
             f"{RL_PYTHON} -c \"import importlib.metadata as m; "
             f"import iris.cluster.client.endpoint_client, iris.cluster.client.job_info, "
             f"iris.rpc.controller_connect, iris.cluster.types; "
             f"print('[rl-iris] marin-iris now', m.version('marin-iris'), "
             f"'(controller-ingress import OK)')\"; "
+            f"{RL_PYTHON} -c \"import botocore; from botocore.docs.utils import "
+            f"DocumentModifiedShape; print('[rl-iris] boto cluster intact: botocore', "
+            f"botocore.__version__)\"; "
             f"{RL_PYTHON} -c \"import torch, vllm, flash_attn, flash_attn_2_cuda; "
             f"print('[rl-iris] post-iris pins intact: torch', torch.__version__, "
             f"'vllm', vllm.__version__)\"; "
