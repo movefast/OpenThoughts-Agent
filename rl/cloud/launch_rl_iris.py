@@ -373,6 +373,18 @@ SKYRL_HOME = "/opt/skyrl"
 # PYTHONPATH makes the live synced OT-Agent code win over the image's baked
 # /opt/openthoughts copy.
 APP_DIR = "/app"
+# marin-iris PyPI version installed at pod bootstrap for the controller-ingress
+# registration path (GAP D). marin-iris is a pure-python wheel published daily
+# from marin main, so this dev build tracks the live controller's endpoint-
+# registration RPC protocol; bump to a newer dev build (or override via --iris-ref)
+# if the controller advances and the RPC drifts. Installed WITHOUT the [controller]
+# extra (the client registration path needs no kubernetes) and under
+# docker/rl_env_constraints.txt so the baked RL-env pins cannot drift.
+DEFAULT_IRIS_VERSION = "marin-iris==0.2.49.dev202607160749"
+# Frozen known-good RL-env freeze (rides the /app bundle at docker/…); used as a
+# uv --constraint so a bootstrap install can add pure-python leaves but never
+# downgrade the baked torch/vLLM/nccl/grpc/numpy/pyarrow/protobuf pins.
+RL_ENV_CONSTRAINTS = f"{APP_DIR}/docker/rl_env_constraints.txt"
 
 
 def _resolve_cluster_config_default() -> str:
@@ -595,6 +607,22 @@ def create_parser() -> argparse.ArgumentParser:
              "analog of --skyrl-ref). The install + a hard `import harbor.literal.rollout_build` "
              "check run under `set -e` so a failed/stale harbor kills the job LOUD rather than "
              "silently running baked harbor. Default: unset = use whatever commit the image baked.",
+    )
+    parser.add_argument(
+        "--iris-ref", "--iris_ref", dest="iris_ref", default=DEFAULT_IRIS_VERSION,
+        help="PyPI version spec for `marin-iris` to `uv pip install` into the RL venv at "
+             "pod bootstrap under `--ingress_mode controller` (the controller-ingress "
+             "registration path hard-imports `iris.cluster.client.*` / `iris.rpc.*`, and "
+             "the gpu-rl image bakes only MarinSkyRL+harbor, never iris — GAP D). The base "
+             "`marin-iris` (NOT the `[controller]` extra: the client registration path needs "
+             "no kubernetes) is installed under `--constraint docker/rl_env_constraints.txt` "
+             "so the baked torch/vLLM/nccl/grpc/numpy/pyarrow/protobuf pins CANNOT drift; a "
+             "hard import + a torch/vllm/flash_attn re-import assert run under `set -e` so a "
+             "clobbered pin or a missing dep KILLS the job loud. marin-iris is a pure-python "
+             "wheel published daily from marin main, so the pinned dev build tracks the live "
+             "controller's RPC protocol. Only used under `--ingress_mode controller`; the "
+             "default direct path never imports iris. Pass a version spec (e.g. "
+             "'marin-iris==0.2.49.dev...') to pin/override.",
     )
     # ----------------------------------------------------------------------- #
     # Literal-token capture + controller ingress (opencode RL literal bridge).  #
@@ -1079,6 +1107,46 @@ def build_task_command(args: argparse.Namespace) -> List[str]:
             f"{RL_PYTHON} -c \"import harbor.literal.rollout_build; "
             f"print('[rl-iris] harbor.literal.rollout_build import OK')\"; "
         )
+    # GAP D fix: install marin-iris into the RL venv at bootstrap for the
+    # controller-ingress registration path. run_rl.py -> register_controller_endpoint
+    # -> hpc/ingress_utils.py hard-imports iris.cluster.client.* / iris.rpc.*, but the
+    # gpu-rl image bakes ONLY MarinSkyRL + harbor (never iris, a marin-monorepo pkg) ->
+    # `ModuleNotFoundError: No module named 'iris'` in driver init. This is the
+    # lightweight analog of --harbor-ref (no ~40-min kaniko rebuild): marin-iris is a
+    # pure-python wheel, installed live off the /app sync. Only needed in controller
+    # mode (direct mode never imports iris), so gate on ingress_mode == controller ->
+    # the default direct path is byte-identical (no install, no env change).
+    #   - NO [controller] extra: that extra pulls kubernetes<36 + Secret-Manager, but
+    #     the CLIENT registration path (EndpointClient + rpc stubs) needs NEITHER
+    #     (verified: importing iris.cluster.client.endpoint_client / .job_info /
+    #     iris.rpc.controller_connect / iris.cluster.types loads grpc + connectrpc +
+    #     rigging + finelog, NOT kubernetes). Skipping it avoids the biggest dep-
+    #     conflict source.
+    #   - --constraint docker/rl_env_constraints.txt: the frozen known-good RL-env set.
+    #     iris's deps (grpcio/protobuf/pyarrow/pydantic/numpy/google-auth/opentelemetry)
+    #     are all already in the RL venv and their >= lower-bounds are satisfied by the
+    #     pins, so the constraint keeps them EXACTLY pinned while uv adds only the
+    #     pure-python leaves (marin-rigging/marin-finelog/connect-python/pyjwt/duckdb/
+    #     zstandard/...). torch/vllm/flash_attn aren't in iris's tree so they're never
+    #     touched. Net: no downgrade of any baked pin is possible.
+    #   - Under `set -e` + a hard import of the exact registration path AND a
+    #     torch/vllm/flash_attn re-import assert: a clobbered pin or a missing dep
+    #     KILLS the job loud at bootstrap rather than dying deep in driver init.
+    iris_refresh = ""
+    if getattr(args, "ingress_mode", "direct") == "controller":
+        ispec = getattr(args, "iris_ref", None) or DEFAULT_IRIS_VERSION
+        iris_refresh = (
+            f"uv pip install --python {shlex.quote(RL_PYTHON)} "
+            f"--constraint {shlex.quote(RL_ENV_CONSTRAINTS)} {shlex.quote(ispec)}; "
+            f"{RL_PYTHON} -c \"import importlib.metadata as m; "
+            f"import iris.cluster.client.endpoint_client, iris.cluster.client.job_info, "
+            f"iris.rpc.controller_connect, iris.cluster.types; "
+            f"print('[rl-iris] marin-iris now', m.version('marin-iris'), "
+            f"'(controller-ingress import OK)')\"; "
+            f"{RL_PYTHON} -c \"import torch, vllm, flash_attn, flash_attn_2_cuda; "
+            f"print('[rl-iris] post-iris pins intact: torch', torch.__version__, "
+            f"'vllm', vllm.__version__)\"; "
+        )
     ctrl = shlex.join(controller_cmd)
     # TileLang JIT-cache warm-start shim (Fix A) — GDN/FlashQLA runs only.
     # SKYRL_GDN_FLASHQLA=1 lazily JIT-compiles the FlashQLA GatedDeltaNet TileLang
@@ -1127,6 +1195,7 @@ def build_task_command(args: argparse.Namespace) -> List[str]:
         f"set -e; cd {APP_DIR}; "
         f"{skyrl_refresh}"
         f"{harbor_refresh}"
+        f"{iris_refresh}"
         f"export SKYRL_HOME={shlex.quote(SKYRL_HOME)}; "
         f"export PYTHONPATH={shlex.quote(pythonpath)}:${{PYTHONPATH:-}}; "
         f"export VLLM_USE_V1=1; "
