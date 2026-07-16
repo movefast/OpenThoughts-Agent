@@ -1149,8 +1149,9 @@ def build_task_command(args: argparse.Namespace) -> List[str]:
         # force-restore them (--no-deps, no re-solve) AFTER, recreating the good image's
         # sequential state. Belt-and-suspenders: assert DocumentModifiedShape imports.
         iris_refresh = (
-            f"_BOTO_BAKED=$({RL_PYTHON} -m pip freeze 2>/dev/null | "
+            f"_BOTO_BAKED=$(uv pip freeze --python {shlex.quote(RL_PYTHON)} 2>/dev/null | "
             f"grep -iE '^(botocore|boto3|s3transfer|awscli)==' | tr '\\n' ' ' || true); "
+            f"echo \"[rl-iris] boto baked pins: $_BOTO_BAKED\"; "
             f"uv pip install --python {shlex.quote(RL_PYTHON)} "
             f"--constraint {shlex.quote(RL_ENV_CONSTRAINTS)} {shlex.quote(ispec)}; "
             f"if [ -n \"$_BOTO_BAKED\" ]; then uv pip install --python "
