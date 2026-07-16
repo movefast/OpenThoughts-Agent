@@ -514,6 +514,18 @@ class LocalRLRunner:
                 if existing_pp
                 else sitecustomize_dir
             )
+            # GAP E#2 diagnostic: confirm the child env is wired (sitecustomize dir on
+            # PYTHONPATH + file present) and report whether the PARENT already imported
+            # accelerate (a parent-side partial import would be the earlier trigger the
+            # child pre-import can't undo). Loud, one line, cheap.
+            print(
+                f"[run_rl][GAP-E2] child PYTHONPATH[0]={child_env['PYTHONPATH'].split(os.pathsep)[0]!r} "
+                f"sitecustomize_exists="
+                f"{os.path.isfile(os.path.join(sitecustomize_dir, 'sitecustomize.py'))} "
+                f"parent_accel_in_modules={'accelerate' in sys.modules} "
+                f"parent_bigmod_in_modules={'accelerate.big_modeling' in sys.modules}",
+                flush=True,
+            )
             proc = subprocess.Popen(cmd, cwd=cwd, env=child_env)
         else:
             proc = subprocess.Popen(cmd, cwd=cwd)
