@@ -46,6 +46,24 @@ def _messages_from_debug(debug: dict[str, Any]) -> list[dict[str, Any]]:
     return [message for message in messages if isinstance(message, dict)]
 
 
+def _chat_template_kwargs_from_debug(debug: dict[str, Any]) -> dict[str, Any]:
+    candidates = [
+        (
+            (debug.get("optional_params") or {}).get("extra_body") or {}
+        ).get("chat_template_kwargs"),
+        (debug.get("extra_body") or {}).get("chat_template_kwargs"),
+        (
+            ((debug.get("additional_args") or {}).get("complete_input_dict") or {})
+        ).get("chat_template_kwargs"),
+    ]
+    for candidate in candidates:
+        if isinstance(candidate, dict):
+            return candidate
+    raise RuntimeError(
+        "second API debug record has no chat_template_kwargs for the actual request"
+    )
+
+
 def audit_second_request(
     *, debug_path: Path, expected_reasoning: str
 ) -> dict[str, Any]:
@@ -79,6 +97,16 @@ def audit_second_request(
             "first response"
         )
 
+    chat_template_kwargs = _chat_template_kwargs_from_debug(debug)
+    if chat_template_kwargs.get("enable_thinking") is not True:
+        raise RuntimeError(
+            "second API request must include enable_thinking=true"
+        )
+    if chat_template_kwargs.get("preserve_thinking") is not True:
+        raise RuntimeError(
+            "second API request must include preserve_thinking=true"
+        )
+
     return {
         "matched": True,
         "message_count": len(messages),
@@ -87,6 +115,10 @@ def audit_second_request(
         "forwarded_reasoning_sha256": hashlib.sha256(
             forwarded[-1].encode("utf-8")
         ).hexdigest(),
+        "chat_template_kwargs": {
+            "enable_thinking": True,
+            "preserve_thinking": True,
+        },
     }
 
 
