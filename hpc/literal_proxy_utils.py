@@ -54,6 +54,15 @@ DEFAULT_LITERAL_PROXY_HOST = "127.0.0.1"
 # symmetry, though the co-located log lives on the CLUSTER (beside the job logs).
 LITERAL_LOG_FILENAME = "literal.jsonl"
 
+# Env var the co-located proxy publishes with the ACTIVE serve's LOCAL literal-log
+# path, so the in-loop RL consumer (MarinSkyRL terminal_bench_generator) can read
+# the shared log and split it per trial by the x-ot-trial-id the proxy stamped.
+# Set ONLY on the enabled path (record_literal on); unset otherwise, so the RL
+# loop's correlation is a no-op by default (byte-identical). It points at the LOCAL
+# staging/append path (synchronously written per response) — NOT the periodic gs://
+# upload — so entries are present the moment a trial finishes.
+LITERAL_LOG_PATH_ENV = "OTAGENT_LITERAL_LOG_PATH"
+
 
 def _slug(job_name: str) -> str:
     """Filesystem-safe slug for a job name (``.`` preserved for readability)."""
@@ -341,7 +350,18 @@ def maybe_serve_literal_proxy(
         log_path: str | Path = _local_staging_path(job_name, token)
     else:
         log_path = literal_log_path(experiments_dir, job_name, token)
-    with serve_record_proxy(
-        upstream_endpoint, log_path, host=host, port=port, remote_uri=remote_uri
-    ) as proxy_endpoint:
-        yield proxy_endpoint
+    # Publish the LOCAL log path so the in-loop RL consumer can correlate the
+    # shared log per trial. Restore the prior value on exit so nested/sequential
+    # serves don't leak a stale path.
+    prior_log_path_env = os.environ.get(LITERAL_LOG_PATH_ENV)
+    os.environ[LITERAL_LOG_PATH_ENV] = str(log_path)
+    try:
+        with serve_record_proxy(
+            upstream_endpoint, log_path, host=host, port=port, remote_uri=remote_uri
+        ) as proxy_endpoint:
+            yield proxy_endpoint
+    finally:
+        if prior_log_path_env is None:
+            os.environ.pop(LITERAL_LOG_PATH_ENV, None)
+        else:
+            os.environ[LITERAL_LOG_PATH_ENV] = prior_log_path_env

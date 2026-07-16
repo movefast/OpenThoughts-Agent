@@ -24,6 +24,7 @@ from __future__ import annotations
 import contextlib
 import fnmatch
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -324,6 +325,37 @@ def test_maybe_serve_enabled_routes_through_serve(monkeypatch, tmp_path):
     # upstream forwarded verbatim; log path derived under <exp>/logs/ with the token
     assert calls["upstream"] == upstream
     assert calls["log_path"] == tmp_path / "logs" / "myjob__tokB_literal.jsonl"
+
+
+def test_maybe_serve_publishes_and_restores_log_path_env(monkeypatch, tmp_path):
+    """S3: the enabled path publishes the active local log path via env for the
+    in-loop RL consumer, and restores the prior value on exit. Disabled = no set."""
+
+    @contextlib.contextmanager
+    def _fake_serve(up, log_path, *, host=lp.DEFAULT_LITERAL_PROXY_HOST, port=lp.DEFAULT_LITERAL_PROXY_PORT, **kw):
+        # The env var must already point at this serve's log DURING the CM.
+        assert os.environ[lp.LITERAL_LOG_PATH_ENV] == str(log_path)
+        yield lp.literal_proxy_endpoint(host, port)
+
+    monkeypatch.setattr(lp, "serve_record_proxy", _fake_serve)
+    monkeypatch.setattr(lp, "serve_token", lambda: "tokC")
+    monkeypatch.delenv(lp.LITERAL_LOG_PATH_ENV, raising=False)
+
+    with lp.maybe_serve_literal_proxy(
+        True, "http://10.0.0.1:8000/v1", experiments_dir=tmp_path, job_name="j"
+    ):
+        assert os.environ[lp.LITERAL_LOG_PATH_ENV] == str(
+            tmp_path / "logs" / "j__tokC_literal.jsonl"
+        )
+    # Restored (unset) on exit.
+    assert lp.LITERAL_LOG_PATH_ENV not in os.environ
+
+    # Disabled path never sets it.
+    monkeypatch.delenv(lp.LITERAL_LOG_PATH_ENV, raising=False)
+    with lp.maybe_serve_literal_proxy(
+        False, "http://10.0.0.1:8000/v1", experiments_dir=tmp_path, job_name="j"
+    ):
+        assert lp.LITERAL_LOG_PATH_ENV not in os.environ
 
 
 # --------------------------------------------------------------------------- #
