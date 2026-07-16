@@ -495,7 +495,28 @@ class LocalRLRunner:
         print(f"\nCommand: {' '.join(cmd[:3])} [... {len(cmd)-3} more args]")
         sys.stdout.flush()
 
-        proc = subprocess.Popen(cmd, cwd=cwd)
+        # GAP E#2 (opencode-rl-literal-interceptor): on the record_literal path,
+        # prepend a dedicated sitecustomize dir to the skyrl subprocess PYTHONPATH so
+        # the child interpreter does a guarded early `import accelerate.big_modeling`
+        # (at interpreter startup, before main_tbench/main_base's first
+        # `from transformers import ...`) — breaking an order-sensitive accelerate
+        # circular import that only fires in this full opencode-RL launch context.
+        # Scoped to the child env only (os.environ untouched); flag-off
+        # (record_literal off) stays byte-identical.
+        if self.config.record_literal:
+            child_env = os.environ.copy()
+            sitecustomize_dir = str(
+                (Path(__file__).resolve().parent / "_skyrl_sitecustomize")
+            )
+            existing_pp = child_env.get("PYTHONPATH", "")
+            child_env["PYTHONPATH"] = (
+                f"{sitecustomize_dir}{os.pathsep}{existing_pp}"
+                if existing_pp
+                else sitecustomize_dir
+            )
+            proc = subprocess.Popen(cmd, cwd=cwd, env=child_env)
+        else:
+            proc = subprocess.Popen(cmd, cwd=cwd)
         self._processes.append(proc)
         return proc.wait()
 
