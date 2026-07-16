@@ -925,6 +925,105 @@ def normalize(args: argparse.Namespace) -> None:
         )
 
 
+def _cluster_dashboard_host(cluster_config_path: Optional[str]) -> Optional[str]:
+    """Bare host of the cluster config's ``dashboard_url`` — the public host of the
+    controller that OWNS endpoints registered on this cluster. Returns None if
+    unreadable/absent."""
+    if not cluster_config_path:
+        return None
+    try:
+        import yaml
+        from urllib.parse import urlparse
+        with open(cluster_config_path) as f:
+            raw = yaml.safe_load(f) or {}
+        url = raw.get("dashboard_url")
+        return urlparse(url).hostname if url else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def validate_controller_ingress_reachability(args: argparse.Namespace) -> None:
+    """Fail loud BEFORE submit when ``--ingress_mode controller`` would produce a
+    capability URL the Daytona sandbox CANNOT reach — the opencode-RL literal
+    interceptor (Exp2) blocker root-caused 2026-07-16.
+
+    WHY: opencode runs in a Daytona sandbox and must reach the co-located vLLM over
+    the public internet at ``https://<ingress_host>/proxy/t/<token>/<endpoint>/v1``.
+    The endpoint is REGISTERED on the controller of the cluster this job runs on
+    (``--cluster``) and the token is minted with THAT controller's signing key. For
+    the capability URL to resolve, ``<ingress_host>`` must be a controller that can
+    route to that endpoint AND be reachable from Daytona:
+
+      * datagen on **marin** works: the endpoint lives on the marin controller and
+        ``ingress_host=iris.oa.dev`` IS that controller → local resolve, and
+        iris.oa.dev is publicly reachable (401 for a bad token).
+      * **CoreWeave** (this launcher's only clusters, ``cw-*``): the endpoint lives on
+        the CoreWeave controller, whose public host (``dashboard_url``, e.g.
+        ``iris-cw-us-east-02a.oa.dev``) is IP-LOCKED to the marin egress with
+        "no off-cluster user surface" → unreachable from Daytona. And iris.oa.dev
+        (marin) only FEDERATES a ``/proxy`` request to a CoreWeave endpoint for a job
+        it DELEGATED (``has_received_job_from_peer``); this launcher submits DIRECTLY
+        to the CoreWeave controller (``bundle.controller.tunnel()``), so iris.oa.dev
+        has no route to the endpoint → the capability URL 404s, opencode never reaches
+        vLLM, RecordProxy captures 0 traffic, ``literal.jsonl`` is never created, and
+        the job burns a whole H100 node making 0 trials.
+
+    So on a CoreWeave cluster, ``--ingress_mode controller`` cannot serve a Daytona
+    sandbox via a directly-submitted job. Remediations (operator decision):
+      (1) submit through the iris.oa.dev federated meta-scheduler so marin delegates to
+          the CoreWeave child and can federation-proxy ``/proxy`` (keep
+          ``--ingress_host iris.oa.dev``); or
+      (2) expose the co-located RecordProxy via a Daytona-reachable public tunnel.
+
+    Escape hatch once a remediation is wired: ``OTAGENT_ALLOW_INGRESS_HOST_MISMATCH=1``.
+    """
+    if getattr(args, "ingress_mode", "direct") != "controller":
+        return
+    if os.environ.get("OTAGENT_ALLOW_INGRESS_HOST_MISMATCH") == "1":
+        print(
+            "[rl-iris] WARNING: OTAGENT_ALLOW_INGRESS_HOST_MISMATCH=1 — skipping the "
+            "controller-ingress reachability guard. The capability URL must be "
+            "Daytona-reachable and route to the endpoint on this cluster's controller.",
+            flush=True,
+        )
+        return
+
+    cluster = str(getattr(args, "cluster", "") or "")
+    ingress_host = str(getattr(args, "ingress_host", "") or "")
+    dash_host = _cluster_dashboard_host(getattr(args, "cluster_config", None))
+    # A CoreWeave cluster is IP-locked (no off-cluster user surface) and this launcher
+    # submits DIRECTLY to it, so a Daytona sandbox cannot reach a capability URL for
+    # this cluster's endpoint — regardless of which host is passed.
+    is_coreweave = cluster.startswith("cw-") or (dash_host or "") != "iris.oa.dev"
+    if is_coreweave:
+        raise SystemExit(
+            "[rl-iris] BLOCKED: --ingress_mode controller is NOT reachable from a "
+            "Daytona sandbox for a directly-submitted CoreWeave job "
+            f"(--cluster={cluster or '?'}, controller host={dash_host or '?'}).\n"
+            "  The agent's capability URL "
+            f"(https://{ingress_host or '<ingress_host>'}/proxy/t/<token>/otagent-<slug>/v1) "
+            "would 404: iris.oa.dev only federates /proxy to a CoreWeave endpoint for a "
+            "job it DELEGATED, but this launcher submits directly to the CoreWeave "
+            "controller; and the CoreWeave controller's own host is IP-locked with no "
+            "off-cluster user surface. opencode would never reach vLLM (0 trials, "
+            "RecordProxy captures nothing) — the 2026-07-16 Exp2 blocker.\n"
+            "  Fix: (1) submit via the iris.oa.dev federated meta-scheduler so marin "
+            "delegates to the CoreWeave child and federation-proxies /proxy, or (2) "
+            "expose the RecordProxy via a Daytona-reachable public tunnel.\n"
+            "  Override (once a fix is wired): OTAGENT_ALLOW_INGRESS_HOST_MISMATCH=1."
+        )
+    # Non-CoreWeave (e.g. a hypothetical marin submission): only the host must match
+    # the controller that owns the endpoint.
+    if ingress_host and dash_host and ingress_host != dash_host:
+        raise SystemExit(
+            f"[rl-iris] BLOCKED: --ingress-host {ingress_host} does not match this "
+            f"cluster's controller host {dash_host} (--cluster={cluster}). The "
+            "capability URL must point at the controller that owns the registered "
+            "endpoint, or the sandbox gets 404. Override with "
+            "OTAGENT_ALLOW_INGRESS_HOST_MISMATCH=1."
+        )
+
+
 def build_task_command(args: argparse.Namespace) -> List[str]:
     """Build the in-container command, multi-node-aware.
 
@@ -1229,6 +1328,11 @@ def main() -> int:
     parser = create_parser()
     args = parser.parse_args()
     normalize(args)
+
+    # Fail loud (before any submit / GPU allocation) when controller-ingress would
+    # produce a capability URL the Daytona sandbox cannot reach — the Exp2 blocker
+    # (opencode never reaches vLLM on CoreWeave via a directly-submitted job).
+    validate_controller_ingress_reachability(args)
 
     if not args.job_name:
         args.job_name = f"rl-iris-{time.strftime('%Y%m%d-%H%M%S')}"
