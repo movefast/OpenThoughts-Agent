@@ -39,6 +39,38 @@ exit 2
     path.chmod(0o755)
 
 
+def _write_fake_docker(path: Path) -> None:
+    path.write_text(
+        """#!/usr/bin/env bash
+set -euo pipefail
+
+case "${1:-}" in
+  run)
+    for arg in "$@"; do
+      printf '%s\\0' "$arg"
+    done > "${FAKE_DOCKER_ARGV}"
+    printf 'fake-container-id\\n'
+    ;;
+  inspect)
+    printf 'true\\n'
+    ;;
+  logs)
+    exit 0
+    ;;
+  rm)
+    exit 0
+    ;;
+  *)
+    printf 'unexpected fake docker command: %s\\n' "$*" >&2
+    exit 2
+    ;;
+esac
+""",
+        encoding="utf-8",
+    )
+    path.chmod(0o755)
+
+
 def _run_launcher_with_fake_vllm(
     tmp_path: Path,
     swap_help_text: str,
@@ -108,6 +140,59 @@ def _run_launcher_with_fake_vllm(
     return [part.decode("utf-8") for part in raw.split(b"\0") if part]
 
 
+def _run_launcher_with_fake_sglang(
+    tmp_path: Path,
+    *,
+    adapter_only: bool = False,
+) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    if adapter_only:
+        checkpoint.joinpath("adapter_config.json").write_text(
+            json.dumps({"base_model_name_or_path": str(tmp_path / "base-model")}),
+            encoding="utf-8",
+        )
+    else:
+        checkpoint.joinpath("config.json").write_text("{}\n", encoding="utf-8")
+
+    fake_docker = tmp_path / "docker"
+    argv_log = tmp_path / "docker_argv.bin"
+    result_root = tmp_path / "result"
+    _write_fake_docker(fake_docker)
+
+    result = subprocess.run(
+        ["bash", str(LAUNCHER)],
+        cwd=REPO_ROOT,
+        env={
+            **os.environ,
+            "CHECKPOINT_PATH": str(checkpoint),
+            "RESULT_ROOT": str(result_root),
+            "JOBS_DIR": str(result_root / "harbor_jobs"),
+            "OPEN_THOUGHTS_ROOT": str(REPO_ROOT),
+            "PYTHON_BIN": sys.executable,
+            "HARBOR_BIN": "/bin/true",
+            "SERVING_BACKEND": "sglang",
+            "SGLANG_DOCKER_BIN": str(fake_docker),
+            "FAKE_DOCKER_ARGV": str(argv_log),
+            "GPU_IDS": "0,1,2,3,4,5,6,7",
+            "MAX_MODEL_LEN": "32768",
+            "MAX_OUTPUT_TOKENS": "8192",
+            "PROACTIVE_SUMMARIZATION_THRESHOLD": "4096",
+            "SERVER_READY_TIMEOUT_SECONDS": "0",
+            "DC_AGENT_SECRET_ENV": "",
+        },
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    if not argv_log.exists():
+        return result, []
+    raw = argv_log.read_bytes()
+    return result, [part.decode("utf-8") for part in raw.split(b"\0") if part]
+
+
 def test_omits_swap_space_when_vllm_serve_does_not_support_it(tmp_path: Path) -> None:
     argv = _run_launcher_with_fake_vllm(
         tmp_path,
@@ -149,6 +234,34 @@ def test_lora_launcher_passes_explicit_max_lora_rank(tmp_path: Path) -> None:
     )
 
     assert argv[argv.index("--max-lora-rank") + 1] == "64"
+
+
+def test_sglang_launcher_uses_full_checkpoint_without_lora_flags(
+    tmp_path: Path,
+) -> None:
+    result, argv = _run_launcher_with_fake_sglang(tmp_path)
+
+    assert result.returncode == 1
+    assert argv[0] == "run"
+    assert "lmsysorg/sglang:v0.5.14-cu130-runtime" in argv
+    command = argv[-1]
+    assert "python3 -m pip install -q distro" in command
+    assert "python3 -m sglang.launch_server" in command
+    assert "--tp-size 8" in command
+    assert "--context-length 32768" in command
+    assert "--reasoning-parser qwen3" in command
+    assert "--max-running-requests 8" in command
+    assert "--language-only" in command
+    assert "--enable-lora" not in command
+    assert "--lora-modules" not in command
+
+
+def test_sglang_launcher_rejects_adapter_only_checkpoint(tmp_path: Path) -> None:
+    result, argv = _run_launcher_with_fake_sglang(tmp_path, adapter_only=True)
+
+    assert result.returncode == 2
+    assert not argv
+    assert "SGLang serving requires a merged full checkpoint" in result.stdout
 
 
 def test_rejects_invalid_harbor_source_checkout(tmp_path: Path) -> None:
@@ -226,6 +339,14 @@ def test_reasoning_history_transport_has_unambiguous_public_name() -> None:
         in launcher
     )
     assert '"FORWARD_REASONING_HISTORY",' in launcher
+
+
+def test_run_manifest_records_serving_backend() -> None:
+    launcher = LAUNCHER.read_text(encoding="utf-8")
+
+    assert 'SERVING_BACKEND="${SERVING_BACKEND:-vllm}"' in launcher
+    assert '"SERVING_BACKEND",' in launcher
+    assert '"SGLANG_IMAGE",' in launcher
 
 
 def test_reasoning_history_assertion_requires_forwarding(tmp_path: Path) -> None:

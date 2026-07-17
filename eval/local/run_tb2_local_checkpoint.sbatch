@@ -26,12 +26,13 @@ OPEN_THOUGHTS_ROOT="${OPEN_THOUGHTS_ROOT:-/work/derek/code/OpenThoughts-Agent}"
 PYTHON_BIN="${PYTHON_BIN:-${OPEN_THOUGHTS_ROOT}/.venv/bin/python}"
 HARBOR_BIN="${HARBOR_BIN:-${OPEN_THOUGHTS_ROOT}/.venv/bin/harbor}"
 HARBOR_SOURCE_ROOT="${HARBOR_SOURCE_ROOT:-}"
+SERVING_BACKEND="${SERVING_BACKEND:-vllm}"
 
 RUN_TAG="${RUN_TAG:-$(basename "${CHECKPOINT_PATH}")-tb2-local-${SLURM_JOB_ID:-manual}}"
 RESULT_ROOT="${RESULT_ROOT:-${OPEN_THOUGHTS_ROOT}/eval_runs/tb2_local_checkpoint/${RUN_TAG}}"
 JOBS_DIR="${JOBS_DIR:-${RESULT_ROOT}/harbor_jobs}"
 JOB_NAME="${JOB_NAME:-${RUN_TAG}}"
-SERVER_LOG="${SERVER_LOG:-${RESULT_ROOT}/vllm_server.log}"
+SERVER_LOG="${SERVER_LOG:-${RESULT_ROOT}/${SERVING_BACKEND}_server.log}"
 EVAL_LOG="${EVAL_LOG:-${RESULT_ROOT}/harbor_eval.log}"
 SUMMARY_JSON="${SUMMARY_JSON:-${RESULT_ROOT}/summary.json}"
 SUMMARY_MD="${SUMMARY_MD:-${RESULT_ROOT}/summary.md}"
@@ -110,6 +111,15 @@ DATA_PARALLEL_SIZE="${DATA_PARALLEL_SIZE:-1}"
 SWAP_SPACE="${SWAP_SPACE:-}"
 LIMIT_MM_PER_PROMPT="${LIMIT_MM_PER_PROMPT:-}"
 VLLM_BIN="${VLLM_BIN:-/shared_work/derek/miniconda3/envs/agent_harness_evolve/bin/vllm}"
+SGLANG_IMAGE="${SGLANG_IMAGE:-lmsysorg/sglang:v0.5.14-cu130-runtime}"
+SGLANG_DOCKER_BIN="${SGLANG_DOCKER_BIN:-docker}"
+SGLANG_CONTAINER="${SGLANG_CONTAINER:-tb2-sglang-${SLURM_JOB_ID:-manual}}"
+SGLANG_MODEL_MOUNT_SOURCE="${SGLANG_MODEL_MOUNT_SOURCE:-${CHECKPOINT_PATH}}"
+SGLANG_MODEL_MOUNT="${SGLANG_MODEL_MOUNT:-/models/checkpoint}"
+SGLANG_MODEL_PATH="${SGLANG_MODEL_PATH:-${SGLANG_MODEL_MOUNT}}"
+SGLANG_MEM_FRACTION_STATIC="${SGLANG_MEM_FRACTION_STATIC:-0.94}"
+SGLANG_MAX_RUNNING_REQUESTS="${SGLANG_MAX_RUNNING_REQUESTS:-${MAX_NUM_SEQS}}"
+SGLANG_SCHEDULE_POLICY="${SGLANG_SCHEDULE_POLICY:-lpm}"
 REASONING_PARSER="${REASONING_PARSER:-qwen3}"
 TOOL_CALL_PARSER="${TOOL_CALL_PARSER:-}"
 ENABLE_AUTO_TOOL_CHOICE="${ENABLE_AUTO_TOOL_CHOICE:-false}"
@@ -121,6 +131,10 @@ ENFORCE_EAGER="${ENFORCE_EAGER:-true}"
 RUN_DOCKER_PREFLIGHT="${RUN_DOCKER_PREFLIGHT:-false}"
 HARBOR_DELETE_ENVIRONMENT="${HARBOR_DELETE_ENVIRONMENT:-false}"
 
+if [[ "${SERVING_BACKEND}" != "vllm" && "${SERVING_BACKEND}" != "sglang" ]]; then
+  echo "SERVING_BACKEND must be vllm or sglang" >&2
+  exit 2
+fi
 if [[ "${HARBOR_DELETE_ENVIRONMENT}" != "true" && "${HARBOR_DELETE_ENVIRONMENT}" != "false" ]]; then
   echo "HARBOR_DELETE_ENVIRONMENT must be true or false" >&2
   exit 2
@@ -166,12 +180,20 @@ if [[ -n "${HARBOR_SOURCE_ROOT}" ]]; then
   fi
   export PYTHONPATH="${HARBOR_SOURCE_ROOT}/src${PYTHONPATH:+:${PYTHONPATH}}"
 fi
-if [[ ! -x "${VLLM_BIN}" ]]; then
-  echo "vLLM binary is not executable: ${VLLM_BIN}" >&2
+if [[ "${SERVING_BACKEND}" == "vllm" ]]; then
+  if [[ ! -x "${VLLM_BIN}" ]]; then
+    echo "vLLM binary is not executable: ${VLLM_BIN}" >&2
+    exit 2
+  fi
+elif ! command -v "${SGLANG_DOCKER_BIN}" >/dev/null 2>&1; then
+  echo "SGLang Docker binary is not executable: ${SGLANG_DOCKER_BIN}" >&2
   exit 2
 fi
 
-export PATH="$(dirname "${HARBOR_BIN}"):${OPEN_THOUGHTS_ROOT}/.venv/bin:$(dirname "${VLLM_BIN}"):${HOME}/.local/bin:${PATH}"
+export PATH="$(dirname "${HARBOR_BIN}"):${OPEN_THOUGHTS_ROOT}/.venv/bin:${HOME}/.local/bin:${PATH}"
+if [[ "${SERVING_BACKEND}" == "vllm" ]]; then
+  export PATH="$(dirname "${VLLM_BIN}"):${PATH}"
+fi
 export OPENAI_API_KEY="${OPENAI_API_KEY:-dummy}"
 export TOKENIZERS_PARALLELISM="${TOKENIZERS_PARALLELISM:-false}"
 export VLLM_USE_V1="${VLLM_USE_V1:-1}"
@@ -186,6 +208,9 @@ export FORWARD_REASONING_HISTORY ASSERT_FORWARDED_REASONING_HISTORY REASONING_HI
 export MAX_LORA_RANK
 export ALL_TASKS INCLUDE_TASKS TASK_FILE DATASET TASK_PATH MODEL_INFO HARBOR_BIN HARBOR_SOURCE_ROOT PYTHON_BIN
 export HARBOR_DELETE_ENVIRONMENT
+export SERVING_BACKEND SGLANG_IMAGE SGLANG_DOCKER_BIN SGLANG_CONTAINER
+export SGLANG_MODEL_MOUNT_SOURCE SGLANG_MODEL_MOUNT SGLANG_MODEL_PATH
+export SGLANG_MEM_FRACTION_STATIC SGLANG_MAX_RUNNING_REQUESTS SGLANG_SCHEDULE_POLICY
 
 derive_gpu_ids() {
   if [[ -n "${GPU_IDS:-}" ]]; then
@@ -257,6 +282,7 @@ keys = [
     "SERVED_MODEL_NAME",
     "BASE_MODEL",
     "API_BASE",
+    "SERVING_BACKEND",
     "GPU_IDS",
     "TP_SIZE",
     "DATA_PARALLEL_SIZE",
@@ -286,6 +312,15 @@ keys = [
     "TASK_PATH",
     "MODEL_INFO",
     "VLLM_BIN",
+    "SGLANG_IMAGE",
+    "SGLANG_DOCKER_BIN",
+    "SGLANG_CONTAINER",
+    "SGLANG_MODEL_MOUNT_SOURCE",
+    "SGLANG_MODEL_MOUNT",
+    "SGLANG_MODEL_PATH",
+    "SGLANG_MEM_FRACTION_STATIC",
+    "SGLANG_MAX_RUNNING_REQUESTS",
+    "SGLANG_SCHEDULE_POLICY",
     "MAX_LORA_RANK",
     "SWAP_SPACE",
     "LIMIT_MM_PER_PROMPT",
@@ -300,25 +335,41 @@ Path(sys.argv[1]).write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\
 PY
 }
 
-wait_for_vllm() {
-  local deadline="${VLLM_READY_TIMEOUT_SECONDS:-1800}"
+server_is_alive() {
+  if [[ "${SERVING_BACKEND}" == "sglang" ]]; then
+    [[ "$("${SGLANG_DOCKER_BIN}" inspect -f '{{.State.Running}}' "${SGLANG_CONTAINER}" 2>/dev/null || true)" == "true" ]]
+  else
+    [[ -n "${SERVER_PID:-}" ]] && kill -0 "${SERVER_PID}" 2>/dev/null
+  fi
+}
+
+print_server_log_tail() {
+  if [[ "${SERVING_BACKEND}" == "sglang" ]]; then
+    "${SGLANG_DOCKER_BIN}" logs --tail 200 "${SGLANG_CONTAINER}" >&2 2>/dev/null || true
+  else
+    tail -200 "${SERVER_LOG}" >&2 2>/dev/null || true
+  fi
+}
+
+wait_for_server() {
+  local deadline="${SERVER_READY_TIMEOUT_SECONDS:-${VLLM_READY_TIMEOUT_SECONDS:-1800}}"
   local start
   start="$(date +%s)"
   while true; do
     if curl -fsS "${API_BASE}/models" >"${RESULT_ROOT}/models_probe.json" 2>"${RESULT_ROOT}/models_probe.err"; then
       if grep -q "${SERVED_MODEL_NAME}" "${RESULT_ROOT}/models_probe.json"; then
-        echo "vLLM is ready at ${API_BASE}"
+        echo "${SERVING_BACKEND} is ready at ${API_BASE}"
         return 0
       fi
     fi
-    if ! kill -0 "${SERVER_PID}" 2>/dev/null; then
-      echo "vLLM process exited before readiness" >&2
-      tail -200 "${SERVER_LOG}" >&2 || true
+    if ! server_is_alive; then
+      echo "${SERVING_BACKEND} server exited before readiness" >&2
+      print_server_log_tail
       return 1
     fi
-    if (( $(date +%s) - start > deadline )); then
-      echo "timed out waiting for vLLM readiness after ${deadline}s" >&2
-      tail -200 "${SERVER_LOG}" >&2 || true
+    if (( $(date +%s) - start >= deadline )); then
+      echo "timed out waiting for ${SERVING_BACKEND} readiness after ${deadline}s" >&2
+      print_server_log_tail
       return 1
     fi
     sleep 10
@@ -347,8 +398,18 @@ vllm_serve_supports_flag() {
 
 cleanup() {
   local exit_code=$?
+  if [[ -n "${SERVER_LOG_PID:-}" ]] && kill -0 "${SERVER_LOG_PID}" 2>/dev/null; then
+    kill "${SERVER_LOG_PID}" 2>/dev/null || true
+    wait "${SERVER_LOG_PID}" 2>/dev/null || true
+  fi
+  if [[ "${SERVING_BACKEND}" == "sglang" ]]; then
+    if "${SGLANG_DOCKER_BIN}" inspect "${SGLANG_CONTAINER}" >/dev/null 2>&1; then
+      echo "stopping SGLang container=${SGLANG_CONTAINER}"
+      "${SGLANG_DOCKER_BIN}" rm -f "${SGLANG_CONTAINER}" >/dev/null 2>&1 || true
+    fi
+  fi
   if [[ -n "${SERVER_PID:-}" ]] && kill -0 "${SERVER_PID}" 2>/dev/null; then
-    echo "stopping vLLM server pid=${SERVER_PID}"
+    echo "stopping ${SERVING_BACKEND} server pid=${SERVER_PID}"
     kill "${SERVER_PID}" 2>/dev/null || true
     wait "${SERVER_PID}" 2>/dev/null || true
   fi
@@ -364,6 +425,7 @@ echo "result root: ${RESULT_ROOT}"
 echo "job name: ${JOB_NAME}"
 echo "api base: ${API_BASE}"
 echo "served model: ${SERVED_MODEL_NAME}"
+echo "serving backend: ${SERVING_BACKEND}"
 echo "gpu ids: ${GPU_IDS}"
 echo "tp size: ${TP_SIZE}"
 echo "dp size: ${DATA_PARALLEL_SIZE}"
@@ -384,106 +446,176 @@ if [[ "${RUN_DOCKER_PREFLIGHT}" == "true" ]]; then
   "${PYTHON_BIN}" "${OPEN_THOUGHTS_ROOT}/eval/local/tbench_docker_preflight.py" --cleanup | tee "${RESULT_ROOT}/docker_preflight.log"
 fi
 
+ADAPTER_ONLY=false
 if [[ -f "${CHECKPOINT_PATH}/adapter_config.json" && ! -f "${CHECKPOINT_PATH}/config.json" ]]; then
-  if [[ -z "${BASE_MODEL}" ]]; then
-    BASE_MODEL="$("${PYTHON_BIN}" - "${CHECKPOINT_PATH}/adapter_config.json" <<'PY'
+  ADAPTER_ONLY=true
+fi
+
+if [[ "${SERVING_BACKEND}" == "sglang" ]]; then
+  if [[ "${ADAPTER_ONLY}" == "true" ]]; then
+    echo "SGLang serving requires a merged full checkpoint; adapter-only input is not allowed: ${CHECKPOINT_PATH}" >&2
+    exit 2
+  fi
+  if [[ "${DATA_PARALLEL_SIZE}" != "1" ]]; then
+    echo "SGLang launcher currently requires DATA_PARALLEL_SIZE=1" >&2
+    exit 2
+  fi
+  if [[ ! -d "${SGLANG_MODEL_MOUNT_SOURCE}" ]]; then
+    echo "SGLang model mount source does not exist: ${SGLANG_MODEL_MOUNT_SOURCE}" >&2
+    exit 2
+  fi
+
+  sglang_args=(
+    python3 -m sglang.launch_server
+    --model-path "${SGLANG_MODEL_PATH}"
+    --served-model-name "${SERVED_MODEL_NAME}"
+    --tp-size "${TP_SIZE}"
+    --context-length "${MAX_MODEL_LEN}"
+    --mem-fraction-static "${SGLANG_MEM_FRACTION_STATIC}"
+    --max-running-requests "${SGLANG_MAX_RUNNING_REQUESTS}"
+    --schedule-policy "${SGLANG_SCHEDULE_POLICY}"
+    --trust-remote-code
+    --host "${HOST}"
+    --port "${PORT}"
+  )
+  if [[ -n "${REASONING_PARSER}" ]]; then
+    sglang_args+=(--reasoning-parser "${REASONING_PARSER}")
+  fi
+  if [[ "${LANGUAGE_MODEL_ONLY}" == "true" ]]; then
+    sglang_args+=(--language-only)
+  fi
+
+  printf -v sglang_exec '%q ' "${sglang_args[@]}"
+  sglang_command="python3 -m pip install -q distro && exec ${sglang_exec% }"
+  docker_cmd=(
+    "${SGLANG_DOCKER_BIN}" run -d
+    --name "${SGLANG_CONTAINER}"
+    --network host
+    --ipc host
+    --shm-size 128g
+    --ulimit memlock=-1
+    --ulimit stack=67108864
+    --gpus all
+    -e CUDA_DEVICE_ORDER=PCI_BUS_ID
+    -e CUDA_VISIBLE_DEVICES="${GPU_IDS}"
+    -v "${SGLANG_MODEL_MOUNT_SOURCE}:${SGLANG_MODEL_MOUNT}:ro"
+    --entrypoint bash
+    "${SGLANG_IMAGE}"
+    -lc "${sglang_command}"
+  )
+
+  printf 'SGLang Docker command:'
+  printf ' %q' "${docker_cmd[@]}"
+  printf '\n'
+  if "${SGLANG_DOCKER_BIN}" inspect "${SGLANG_CONTAINER}" >/dev/null 2>&1; then
+    "${SGLANG_DOCKER_BIN}" rm -f "${SGLANG_CONTAINER}" >/dev/null 2>&1 || true
+  fi
+  SERVER_ID="$("${docker_cmd[@]}")"
+  echo "SGLang container id=${SERVER_ID}"
+  "${SGLANG_DOCKER_BIN}" logs -f "${SGLANG_CONTAINER}" >"${SERVER_LOG}" 2>&1 &
+  SERVER_LOG_PID=$!
+else
+  if [[ "${ADAPTER_ONLY}" == "true" ]]; then
+    if [[ -z "${BASE_MODEL}" ]]; then
+      BASE_MODEL="$("${PYTHON_BIN}" - "${CHECKPOINT_PATH}/adapter_config.json" <<'PY'
 import json
 import sys
 cfg = json.load(open(sys.argv[1]))
 print(cfg.get("base_model_name_or_path") or "")
 PY
-)"
-  fi
-  if [[ -z "${BASE_MODEL}" ]]; then
-    echo "LoRA checkpoint needs BASE_MODEL or adapter_config.json base_model_name_or_path" >&2
-    exit 2
-  fi
-  echo "starting LoRA vLLM server for base=${BASE_MODEL}"
-  cmd=(
-    "${VLLM_BIN}" serve "${BASE_MODEL}"
-    --host "${HOST}"
-    --port "${PORT}"
-    --served-model-name "${BASE_SERVED_NAME}"
-    --tensor-parallel-size "${TP_SIZE}"
-    --distributed-executor-backend "${DISTRIBUTED_EXECUTOR_BACKEND}"
-    --dtype bfloat16
-    --max-model-len "${MAX_MODEL_LEN}"
-    --gpu-memory-utilization "${GPU_MEMORY_UTILIZATION}"
-    --max-num-seqs "${MAX_NUM_SEQS}"
-    --trust-remote-code
-    --enable-lora
-    --lora-modules "${SERVED_MODEL_NAME}=${CHECKPOINT_PATH}"
-  )
-  if [[ -n "${MAX_LORA_RANK}" ]]; then
-    cmd+=(--max-lora-rank "${MAX_LORA_RANK}")
-  fi
-else
-  echo "starting full-checkpoint vLLM server"
-  cmd=(
-    "${VLLM_BIN}" serve "${CHECKPOINT_PATH}"
-    --host "${HOST}"
-    --port "${PORT}"
-    --served-model-name "${SERVED_MODEL_NAME}"
-    --tensor-parallel-size "${TP_SIZE}"
-    --distributed-executor-backend "${DISTRIBUTED_EXECUTOR_BACKEND}"
-    --dtype bfloat16
-    --max-model-len "${MAX_MODEL_LEN}"
-    --gpu-memory-utilization "${GPU_MEMORY_UTILIZATION}"
-    --max-num-seqs "${MAX_NUM_SEQS}"
-    --trust-remote-code
-  )
-fi
-
-if [[ -n "${REASONING_PARSER}" ]]; then
-  cmd+=(--reasoning-parser "${REASONING_PARSER}")
-fi
-if [[ "${ENABLE_AUTO_TOOL_CHOICE}" == "true" ]]; then
-  cmd+=(--enable-auto-tool-choice)
-fi
-if [[ -n "${TOOL_CALL_PARSER}" ]]; then
-  cmd+=(--tool-call-parser "${TOOL_CALL_PARSER}")
-fi
-if [[ "${ENABLE_PREFIX_CACHING}" == "true" ]]; then
-  cmd+=(--enable-prefix-caching)
-fi
-if [[ "${LANGUAGE_MODEL_ONLY}" == "true" ]]; then
-  cmd+=(--language-model-only)
-fi
-if [[ "${DISABLE_CUSTOM_ALL_REDUCE}" == "true" ]]; then
-  cmd+=(--disable-custom-all-reduce)
-fi
-if [[ "${ENFORCE_EAGER}" == "true" ]]; then
-  cmd+=(--enforce-eager)
-fi
-if [[ -n "${MAX_NUM_BATCHED_TOKENS}" ]]; then
-  cmd+=(--max-num-batched-tokens "${MAX_NUM_BATCHED_TOKENS}")
-fi
-if [[ "${DATA_PARALLEL_SIZE}" != "1" ]]; then
-  if vllm_serve_supports_flag "--data-parallel-size"; then
-    cmd+=(--data-parallel-size "${DATA_PARALLEL_SIZE}")
+      )"
+    fi
+    if [[ -z "${BASE_MODEL}" ]]; then
+      echo "LoRA checkpoint needs BASE_MODEL or adapter_config.json base_model_name_or_path" >&2
+      exit 2
+    fi
+    echo "starting LoRA vLLM server for base=${BASE_MODEL}"
+    cmd=(
+      "${VLLM_BIN}" serve "${BASE_MODEL}"
+      --host "${HOST}"
+      --port "${PORT}"
+      --served-model-name "${BASE_SERVED_NAME}"
+      --tensor-parallel-size "${TP_SIZE}"
+      --distributed-executor-backend "${DISTRIBUTED_EXECUTOR_BACKEND}"
+      --dtype bfloat16
+      --max-model-len "${MAX_MODEL_LEN}"
+      --gpu-memory-utilization "${GPU_MEMORY_UTILIZATION}"
+      --max-num-seqs "${MAX_NUM_SEQS}"
+      --trust-remote-code
+      --enable-lora
+      --lora-modules "${SERVED_MODEL_NAME}=${CHECKPOINT_PATH}"
+    )
+    if [[ -n "${MAX_LORA_RANK}" ]]; then
+      cmd+=(--max-lora-rank "${MAX_LORA_RANK}")
+    fi
   else
-    echo "requested DATA_PARALLEL_SIZE=${DATA_PARALLEL_SIZE}, but vLLM serve does not support --data-parallel-size" >&2
-    exit 2
+    echo "starting full-checkpoint vLLM server"
+    cmd=(
+      "${VLLM_BIN}" serve "${CHECKPOINT_PATH}"
+      --host "${HOST}"
+      --port "${PORT}"
+      --served-model-name "${SERVED_MODEL_NAME}"
+      --tensor-parallel-size "${TP_SIZE}"
+      --distributed-executor-backend "${DISTRIBUTED_EXECUTOR_BACKEND}"
+      --dtype bfloat16
+      --max-model-len "${MAX_MODEL_LEN}"
+      --gpu-memory-utilization "${GPU_MEMORY_UTILIZATION}"
+      --max-num-seqs "${MAX_NUM_SEQS}"
+      --trust-remote-code
+    )
   fi
-fi
-if [[ -n "${SWAP_SPACE}" ]]; then
-  if vllm_serve_supports_flag "--swap-space"; then
-    cmd+=(--swap-space "${SWAP_SPACE}")
-  else
-    echo "vLLM serve does not support --swap-space; omitting SWAP_SPACE=${SWAP_SPACE}"
+
+  if [[ -n "${REASONING_PARSER}" ]]; then
+    cmd+=(--reasoning-parser "${REASONING_PARSER}")
   fi
-fi
-if [[ -n "${LIMIT_MM_PER_PROMPT}" ]]; then
-  cmd+=(--limit-mm-per-prompt "${LIMIT_MM_PER_PROMPT}")
+  if [[ "${ENABLE_AUTO_TOOL_CHOICE}" == "true" ]]; then
+    cmd+=(--enable-auto-tool-choice)
+  fi
+  if [[ -n "${TOOL_CALL_PARSER}" ]]; then
+    cmd+=(--tool-call-parser "${TOOL_CALL_PARSER}")
+  fi
+  if [[ "${ENABLE_PREFIX_CACHING}" == "true" ]]; then
+    cmd+=(--enable-prefix-caching)
+  fi
+  if [[ "${LANGUAGE_MODEL_ONLY}" == "true" ]]; then
+    cmd+=(--language-model-only)
+  fi
+  if [[ "${DISABLE_CUSTOM_ALL_REDUCE}" == "true" ]]; then
+    cmd+=(--disable-custom-all-reduce)
+  fi
+  if [[ "${ENFORCE_EAGER}" == "true" ]]; then
+    cmd+=(--enforce-eager)
+  fi
+  if [[ -n "${MAX_NUM_BATCHED_TOKENS}" ]]; then
+    cmd+=(--max-num-batched-tokens "${MAX_NUM_BATCHED_TOKENS}")
+  fi
+  if [[ "${DATA_PARALLEL_SIZE}" != "1" ]]; then
+    if vllm_serve_supports_flag "--data-parallel-size"; then
+      cmd+=(--data-parallel-size "${DATA_PARALLEL_SIZE}")
+    else
+      echo "requested DATA_PARALLEL_SIZE=${DATA_PARALLEL_SIZE}, but vLLM serve does not support --data-parallel-size" >&2
+      exit 2
+    fi
+  fi
+  if [[ -n "${SWAP_SPACE}" ]]; then
+    if vllm_serve_supports_flag "--swap-space"; then
+      cmd+=(--swap-space "${SWAP_SPACE}")
+    else
+      echo "vLLM serve does not support --swap-space; omitting SWAP_SPACE=${SWAP_SPACE}"
+    fi
+  fi
+  if [[ -n "${LIMIT_MM_PER_PROMPT}" ]]; then
+    cmd+=(--limit-mm-per-prompt "${LIMIT_MM_PER_PROMPT}")
+  fi
+
+  printf 'vLLM command:'
+  printf ' %q' "${cmd[@]}"
+  printf '\n'
+  "${cmd[@]}" >"${SERVER_LOG}" 2>&1 &
+  SERVER_PID=$!
 fi
 
-printf 'vLLM command:'
-printf ' %q' "${cmd[@]}"
-printf '\n'
-"${cmd[@]}" >"${SERVER_LOG}" 2>&1 &
-SERVER_PID=$!
-
-wait_for_vllm
+wait_for_server
 
 if [[ "${ASSERT_FORWARDED_REASONING_HISTORY}" == "true" ]]; then
   if [[ ! -f "${REASONING_HISTORY_ASSERT_SCRIPT}" ]]; then
