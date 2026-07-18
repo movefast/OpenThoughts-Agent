@@ -78,6 +78,7 @@ INCLUDE_TASKS="${INCLUDE_TASKS:-}"
 TASK_FILE="${TASK_FILE:-}"
 DATASET="${DATASET-terminal-bench@2.0}"
 TASK_PATH="${TASK_PATH:-}"
+EXPECTED_TASK_COUNT="${EXPECTED_TASK_COUNT:-}"
 MODEL_INFO="${MODEL_INFO:-}"
 
 if ! [[ "${MAX_MODEL_LEN}" =~ ^[1-9][0-9]*$ && "${MAX_OUTPUT_TOKENS}" =~ ^[1-9][0-9]*$ ]]; then
@@ -151,6 +152,10 @@ if [[ "${ASSERT_FORWARDED_REASONING_HISTORY}" == "true" && "${FORWARD_REASONING_
   echo "ASSERT_FORWARDED_REASONING_HISTORY=true requires FORWARD_REASONING_HISTORY=true" >&2
   exit 2
 fi
+if [[ -n "${EXPECTED_TASK_COUNT}" ]] && ! [[ "${EXPECTED_TASK_COUNT}" =~ ^[1-9][0-9]*$ ]]; then
+  echo "EXPECTED_TASK_COUNT must be empty or a positive integer" >&2
+  exit 2
+fi
 
 mkdir -p "${RESULT_ROOT}" "${JOBS_DIR}" "${OPEN_THOUGHTS_ROOT}/eval_runs/slurm_logs"
 
@@ -206,7 +211,7 @@ export TIMEOUT_MULTIPLIER AGENT_SETUP_TIMEOUT_MULTIPLIER AGENT_TIMEOUT_MULTIPLIE
 export LLM_CALL_KWARGS_JSON VLLM_BIN CHAT_TEMPLATE_ENABLE_THINKING CHAT_TEMPLATE_PRESERVE_THINKING
 export FORWARD_REASONING_HISTORY ASSERT_FORWARDED_REASONING_HISTORY REASONING_HISTORY_ASSERT_SCRIPT
 export MAX_LORA_RANK
-export ALL_TASKS INCLUDE_TASKS TASK_FILE DATASET TASK_PATH MODEL_INFO HARBOR_BIN HARBOR_SOURCE_ROOT PYTHON_BIN
+export ALL_TASKS INCLUDE_TASKS TASK_FILE DATASET TASK_PATH EXPECTED_TASK_COUNT MODEL_INFO HARBOR_BIN HARBOR_SOURCE_ROOT PYTHON_BIN
 export HARBOR_DELETE_ENVIRONMENT
 export SERVING_BACKEND SGLANG_IMAGE SGLANG_DOCKER_BIN SGLANG_CONTAINER
 export SGLANG_MODEL_MOUNT_SOURCE SGLANG_MODEL_MOUNT SGLANG_MODEL_PATH
@@ -310,6 +315,7 @@ keys = [
     "TASK_FILE",
     "DATASET",
     "TASK_PATH",
+    "EXPECTED_TASK_COUNT",
     "MODEL_INFO",
     "VLLM_BIN",
     "SGLANG_IMAGE",
@@ -333,6 +339,66 @@ keys = [
 manifest = {key: os.environ.get(key, "") for key in keys}
 Path(sys.argv[1]).write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
 PY
+}
+
+validate_local_task_discovery() {
+  if [[ -z "${TASK_PATH}" ]]; then
+    return
+  fi
+  if [[ ! -d "${TASK_PATH}" ]]; then
+    echo "TASK_PATH does not exist: ${TASK_PATH}" >&2
+    exit 2
+  fi
+  local report="${RESULT_ROOT}/task_discovery_preflight.json"
+  local discovered_count
+  if ! discovered_count="$("${PYTHON_BIN}" - "${TASK_PATH}" "${report}" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+from harbor.models.task.task import Task
+
+root = Path(sys.argv[1]).resolve()
+report_path = Path(sys.argv[2])
+candidates = sorted(
+    child
+    for child in root.iterdir()
+    if child.is_dir() and (child / "task.toml").is_file()
+)
+valid = []
+invalid = []
+for candidate in candidates:
+    if Task.is_valid_dir(candidate):
+        valid.append(candidate.name)
+        continue
+    try:
+        Task(candidate)
+    except Exception as exc:
+        reason = f"{type(exc).__name__}: {exc}"
+    else:
+        reason = "Task.is_valid_dir returned false"
+    invalid.append({"task_name": candidate.name, "reason": reason})
+payload = {
+    "task_path": str(root),
+    "candidate_count": len(candidates),
+    "discovered_count": len(valid),
+    "discovered_task_names": valid,
+    "invalid_count": len(invalid),
+    "invalid_task_names": [record["task_name"] for record in invalid],
+    "invalid_tasks": invalid,
+}
+report_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+print(len(valid))
+PY
+)"; then
+    echo "failed to inspect Harbor local task discovery under ${TASK_PATH}" >&2
+    exit 2
+  fi
+  echo "Harbor local task discovery: discovered=${discovered_count} report=${report}"
+  if [[ -n "${EXPECTED_TASK_COUNT}" && "${discovered_count}" != "${EXPECTED_TASK_COUNT}" ]]; then
+    echo "Harbor discovered ${discovered_count} local tasks; expected ${EXPECTED_TASK_COUNT}; see ${report}" >&2
+    exit 2
+  fi
 }
 
 server_is_alive() {
@@ -417,6 +483,19 @@ cleanup() {
 }
 trap cleanup EXIT
 
+if [[ -n "${DATASET}" && -n "${TASK_PATH}" ]]; then
+  echo "DATASET cannot be combined with TASK_PATH" >&2
+  exit 2
+fi
+if [[ -z "${DATASET}" && -z "${TASK_PATH}" ]]; then
+  echo "one of DATASET or TASK_PATH is required" >&2
+  exit 2
+fi
+if ! [[ "${NUM_SEEDS}" =~ ^[1-9][0-9]*$ ]]; then
+  echo "NUM_SEEDS must be a positive integer" >&2
+  exit 2
+fi
+
 echo "============================================"
 echo "TB2 local-checkpoint eval"
 echo "============================================"
@@ -441,6 +520,7 @@ echo "harbor_delete_environment=${HARBOR_DELETE_ENVIRONMENT}"
 echo "============================================"
 
 write_run_manifest
+validate_local_task_discovery
 
 if [[ "${RUN_DOCKER_PREFLIGHT}" == "true" ]]; then
   "${PYTHON_BIN}" "${OPEN_THOUGHTS_ROOT}/eval/local/tbench_docker_preflight.py" --cleanup | tee "${RESULT_ROOT}/docker_preflight.log"
@@ -630,18 +710,6 @@ if [[ "${ASSERT_FORWARDED_REASONING_HISTORY}" == "true" ]]; then
     --output "${RESULT_ROOT}/reasoning_history_forwarding_audit.json"
 fi
 
-if [[ -n "${DATASET}" && -n "${TASK_PATH}" ]]; then
-  echo "DATASET cannot be combined with TASK_PATH" >&2
-  exit 2
-fi
-if [[ -z "${DATASET}" && -z "${TASK_PATH}" ]]; then
-  echo "one of DATASET or TASK_PATH is required" >&2
-  exit 2
-fi
-if ! [[ "${NUM_SEEDS}" =~ ^[1-9][0-9]*$ ]]; then
-  echo "NUM_SEEDS must be a positive integer" >&2
-  exit 2
-fi
 DEFAULT_TASKS=(
   fix-git
   cobol-modernization

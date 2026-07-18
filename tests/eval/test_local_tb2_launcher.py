@@ -334,6 +334,86 @@ def test_explicit_empty_dataset_is_preserved_for_local_task_path() -> None:
     assert 'TASK_PATH="${TASK_PATH:-}"' in launcher
 
 
+def test_local_task_discovery_count_mismatch_fails_before_server(
+    tmp_path: Path,
+) -> None:
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    checkpoint.joinpath("config.json").write_text("{}\n", encoding="utf-8")
+    task_root = tmp_path / "tasks"
+    for name, conflicting in (("valid-task", False), ("invalid-task", True)):
+        task = task_root / name
+        (task / "environment").mkdir(parents=True)
+        (task / "environment" / "Dockerfile").write_text(
+            "FROM ubuntu:22.04\n", encoding="utf-8"
+        )
+        (task / "instruction.md").write_text("Do the task.\n", encoding="utf-8")
+        (task / "tests").mkdir()
+        (task / "tests" / "test.sh").write_text(
+            "#!/bin/sh\nexit 1\n", encoding="utf-8"
+        )
+        resource_fields = (
+            'memory = "2G"\nmemory_mb = 4096\n'
+            if conflicting
+            else "memory_mb = 4096\n"
+        )
+        (task / "task.toml").write_text(
+            'version = "1.0"\n\n'
+            "[metadata]\n"
+            'category = "fixture"\n\n'
+            "[verifier]\n"
+            "timeout_sec = 900.0\n\n"
+            "[agent]\n"
+            "timeout_sec = 900.0\n\n"
+            "[environment]\n"
+            f"{resource_fields}",
+            encoding="utf-8",
+        )
+    fake_docker = tmp_path / "docker"
+    argv_log = tmp_path / "docker_argv.bin"
+    _write_fake_docker(fake_docker)
+    result_root = tmp_path / "result"
+
+    result = subprocess.run(
+        ["bash", str(LAUNCHER)],
+        cwd=REPO_ROOT,
+        env={
+            **os.environ,
+            "CHECKPOINT_PATH": str(checkpoint),
+            "RESULT_ROOT": str(result_root),
+            "JOBS_DIR": str(result_root / "harbor_jobs"),
+            "OPEN_THOUGHTS_ROOT": str(REPO_ROOT),
+            "PYTHON_BIN": sys.executable,
+            "HARBOR_BIN": "/bin/true",
+            "SERVING_BACKEND": "sglang",
+            "SGLANG_DOCKER_BIN": str(fake_docker),
+            "FAKE_DOCKER_ARGV": str(argv_log),
+            "GPU_IDS": "0,1,2,3,4,5,6,7",
+            "DATASET": "",
+            "TASK_PATH": str(task_root),
+            "EXPECTED_TASK_COUNT": "2",
+            "MAX_MODEL_LEN": "32768",
+            "MAX_OUTPUT_TOKENS": "8192",
+            "PROACTIVE_SUMMARIZATION_THRESHOLD": "4096",
+            "DC_AGENT_SECRET_ENV": "",
+        },
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+
+    assert result.returncode == 2
+    assert "Harbor discovered 1 local tasks; expected 2" in result.stdout
+    assert not argv_log.exists()
+    report = json.loads(
+        (result_root / "task_discovery_preflight.json").read_text(encoding="utf-8")
+    )
+    assert report["discovered_count"] == 1
+    assert report["invalid_task_names"] == ["invalid-task"]
+
+
 def test_reasoning_history_transport_has_unambiguous_public_name() -> None:
     launcher = LAUNCHER.read_text(encoding="utf-8")
 
