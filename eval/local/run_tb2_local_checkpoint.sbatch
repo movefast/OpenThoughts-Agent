@@ -76,7 +76,7 @@ fi
 ALL_TASKS="${ALL_TASKS:-true}"
 INCLUDE_TASKS="${INCLUDE_TASKS:-}"
 TASK_FILE="${TASK_FILE:-}"
-DATASET="${DATASET:-terminal-bench@2.0}"
+DATASET="${DATASET-terminal-bench@2.0}"
 TASK_PATH="${TASK_PATH:-}"
 MODEL_INFO="${MODEL_INFO:-}"
 

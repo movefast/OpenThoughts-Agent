@@ -327,6 +327,13 @@ def test_harbor_lifecycle_is_explicit_and_cache_preserving_by_default() -> None:
     assert '"HARBOR_DELETE_ENVIRONMENT",' in launcher
 
 
+def test_explicit_empty_dataset_is_preserved_for_local_task_path() -> None:
+    launcher = LAUNCHER.read_text(encoding="utf-8")
+
+    assert 'DATASET="${DATASET-terminal-bench@2.0}"' in launcher
+    assert 'TASK_PATH="${TASK_PATH:-}"' in launcher
+
+
 def test_reasoning_history_transport_has_unambiguous_public_name() -> None:
     launcher = LAUNCHER.read_text(encoding="utf-8")
 
