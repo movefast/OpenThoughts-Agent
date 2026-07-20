@@ -144,6 +144,7 @@ def _run_launcher_with_fake_sglang(
     tmp_path: Path,
     *,
     adapter_only: bool = False,
+    extra_env: dict[str, str] | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
     checkpoint = tmp_path / "checkpoint"
     checkpoint.mkdir()
@@ -160,27 +161,31 @@ def _run_launcher_with_fake_sglang(
     result_root = tmp_path / "result"
     _write_fake_docker(fake_docker)
 
+    env = {
+        **os.environ,
+        "CHECKPOINT_PATH": str(checkpoint),
+        "RESULT_ROOT": str(result_root),
+        "JOBS_DIR": str(result_root / "harbor_jobs"),
+        "OPEN_THOUGHTS_ROOT": str(REPO_ROOT),
+        "PYTHON_BIN": sys.executable,
+        "HARBOR_BIN": "/bin/true",
+        "SERVING_BACKEND": "sglang",
+        "SGLANG_DOCKER_BIN": str(fake_docker),
+        "FAKE_DOCKER_ARGV": str(argv_log),
+        "GPU_IDS": "0,1,2,3,4,5,6,7",
+        "MAX_MODEL_LEN": "32768",
+        "MAX_OUTPUT_TOKENS": "8192",
+        "PROACTIVE_SUMMARIZATION_THRESHOLD": "4096",
+        "SERVER_READY_TIMEOUT_SECONDS": "0",
+        "DC_AGENT_SECRET_ENV": "",
+    }
+    if extra_env:
+        env.update(extra_env)
+
     result = subprocess.run(
         ["bash", str(LAUNCHER)],
         cwd=REPO_ROOT,
-        env={
-            **os.environ,
-            "CHECKPOINT_PATH": str(checkpoint),
-            "RESULT_ROOT": str(result_root),
-            "JOBS_DIR": str(result_root / "harbor_jobs"),
-            "OPEN_THOUGHTS_ROOT": str(REPO_ROOT),
-            "PYTHON_BIN": sys.executable,
-            "HARBOR_BIN": "/bin/true",
-            "SERVING_BACKEND": "sglang",
-            "SGLANG_DOCKER_BIN": str(fake_docker),
-            "FAKE_DOCKER_ARGV": str(argv_log),
-            "GPU_IDS": "0,1,2,3,4,5,6,7",
-            "MAX_MODEL_LEN": "32768",
-            "MAX_OUTPUT_TOKENS": "8192",
-            "PROACTIVE_SUMMARIZATION_THRESHOLD": "4096",
-            "SERVER_READY_TIMEOUT_SECONDS": "0",
-            "DC_AGENT_SECRET_ENV": "",
-        },
+        env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -254,6 +259,48 @@ def test_sglang_launcher_uses_full_checkpoint_without_lora_flags(
     assert "--language-only" in command
     assert "--enable-lora" not in command
     assert "--lora-modules" not in command
+
+
+def test_sglang_docker_uses_slurm_physical_gpu_allowlist(tmp_path: Path) -> None:
+    result, argv = _run_launcher_with_fake_sglang(
+        tmp_path,
+        extra_env={
+            "SLURM_JOB_ID": "150",
+            "SLURM_JOB_GPUS": "4,5,6,7",
+            "CUDA_VISIBLE_DEVICES": "0,1,2,3",
+            "GPU_IDS": "0,1,2,3",
+            "TP_SIZE": "4",
+        },
+    )
+
+    assert result.returncode == 1
+    assert argv[argv.index("--gpus") + 1] == '"device=4,5,6,7"'
+    assert "--gpus all" not in " ".join(argv)
+    assert not any(arg.startswith("CUDA_VISIBLE_DEVICES=") for arg in argv)
+    manifest = json.loads((tmp_path / "result" / "run_manifest.json").read_text())
+    assert manifest["GPU_IDS"] == "0,1,2,3"
+    assert manifest["SLURM_JOB_GPUS"] == "4,5,6,7"
+    assert manifest["DOCKER_GPU_IDS"] == "4,5,6,7"
+
+
+def test_sglang_docker_fails_closed_without_slurm_physical_gpu_ids(
+    tmp_path: Path,
+) -> None:
+    result, argv = _run_launcher_with_fake_sglang(
+        tmp_path,
+        extra_env={
+            "SLURM_JOB_ID": "150",
+            "SLURM_JOB_GPUS": "",
+            "SLURM_STEP_GPUS": "",
+            "CUDA_VISIBLE_DEVICES": "0,1,2,3",
+            "GPU_IDS": "0,1,2,3",
+            "TP_SIZE": "4",
+        },
+    )
+
+    assert result.returncode == 2
+    assert not argv
+    assert "physical Docker GPU IDs are unavailable" in result.stdout
 
 
 def test_sglang_launcher_rejects_adapter_only_checkpoint(tmp_path: Path) -> None:

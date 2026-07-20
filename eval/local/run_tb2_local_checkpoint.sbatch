@@ -243,6 +243,41 @@ derive_gpu_ids() {
 
 GPU_IDS="$(derive_gpu_ids)"
 IFS=',' read -r -a GPU_ARRAY <<< "${GPU_IDS}"
+
+derive_docker_gpu_ids() {
+  local slurm_gpu_ids="${SLURM_JOB_GPUS:-${SLURM_STEP_GPUS:-}}"
+  if [[ -n "${SLURM_JOB_ID:-}" ]]; then
+    if [[ -z "${slurm_gpu_ids}" ]]; then
+      echo "physical Docker GPU IDs are unavailable for Slurm job ${SLURM_JOB_ID}; expected SLURM_JOB_GPUS or SLURM_STEP_GPUS" >&2
+      exit 2
+    fi
+    if [[ -n "${DOCKER_GPU_IDS:-}" && "${DOCKER_GPU_IDS}" != "${slurm_gpu_ids}" ]]; then
+      echo "DOCKER_GPU_IDS (${DOCKER_GPU_IDS}) does not match Slurm physical allocation (${slurm_gpu_ids})" >&2
+      exit 2
+    fi
+    printf '%s\n' "${slurm_gpu_ids}"
+    return
+  fi
+  if [[ -n "${DOCKER_GPU_IDS:-}" ]]; then
+    printf '%s\n' "${DOCKER_GPU_IDS}"
+    return
+  fi
+  printf '%s\n' "${GPU_IDS}"
+}
+
+DOCKER_GPU_IDS=""
+if [[ "${SERVING_BACKEND}" == "sglang" ]]; then
+  DOCKER_GPU_IDS="$(derive_docker_gpu_ids)"
+  if [[ ! "${DOCKER_GPU_IDS}" =~ ^[A-Za-z0-9_.:-]+(,[A-Za-z0-9_.:-]+)*$ ]]; then
+    echo "invalid physical Docker GPU ID list: ${DOCKER_GPU_IDS}" >&2
+    exit 2
+  fi
+  IFS=',' read -r -a DOCKER_GPU_ARRAY <<< "${DOCKER_GPU_IDS}"
+  if (( ${#DOCKER_GPU_ARRAY[@]} != ${#GPU_ARRAY[@]} )); then
+    echo "Docker physical GPU count (${#DOCKER_GPU_ARRAY[@]}) does not match job-visible logical GPU count (${#GPU_ARRAY[@]})" >&2
+    exit 2
+  fi
+fi
 if ! [[ "${DATA_PARALLEL_SIZE}" =~ ^[1-9][0-9]*$ ]]; then
   echo "DATA_PARALLEL_SIZE must be a positive integer" >&2
   exit 2
@@ -267,7 +302,7 @@ if (( TP_SIZE * DATA_PARALLEL_SIZE > ${#GPU_ARRAY[@]} )); then
   exit 2
 fi
 export CUDA_VISIBLE_DEVICES="${GPU_IDS}"
-export GPU_IDS TP_SIZE DATA_PARALLEL_SIZE
+export GPU_IDS DOCKER_GPU_IDS TP_SIZE DATA_PARALLEL_SIZE
 
 write_run_manifest() {
   "${PYTHON_BIN}" - "$RESULT_ROOT/run_manifest.json" <<'PY'
@@ -289,6 +324,10 @@ keys = [
     "API_BASE",
     "SERVING_BACKEND",
     "GPU_IDS",
+    "CUDA_VISIBLE_DEVICES",
+    "SLURM_JOB_GPUS",
+    "SLURM_STEP_GPUS",
+    "DOCKER_GPU_IDS",
     "TP_SIZE",
     "DATA_PARALLEL_SIZE",
     "MAX_MODEL_LEN",
@@ -505,7 +544,10 @@ echo "job name: ${JOB_NAME}"
 echo "api base: ${API_BASE}"
 echo "served model: ${SERVED_MODEL_NAME}"
 echo "serving backend: ${SERVING_BACKEND}"
-echo "gpu ids: ${GPU_IDS}"
+echo "job-visible logical gpu ids: ${GPU_IDS}"
+if [[ "${SERVING_BACKEND}" == "sglang" ]]; then
+  echo "Docker physical gpu ids: ${DOCKER_GPU_IDS}"
+fi
 echo "tp size: ${TP_SIZE}"
 echo "dp size: ${DATA_PARALLEL_SIZE}"
 echo "timeouts: task=${TIMEOUT_MULTIPLIER} setup=${AGENT_SETUP_TIMEOUT_MULTIPLIER} agent=${AGENT_TIMEOUT_MULTIPLIER} verifier=${VERIFIER_TIMEOUT_MULTIPLIER}"
@@ -567,6 +609,7 @@ if [[ "${SERVING_BACKEND}" == "sglang" ]]; then
 
   printf -v sglang_exec '%q ' "${sglang_args[@]}"
   sglang_command="python3 -m pip install -q distro && exec ${sglang_exec% }"
+  docker_gpu_request="\"device=${DOCKER_GPU_IDS}\""
   docker_cmd=(
     "${SGLANG_DOCKER_BIN}" run -d
     --name "${SGLANG_CONTAINER}"
@@ -575,9 +618,8 @@ if [[ "${SERVING_BACKEND}" == "sglang" ]]; then
     --shm-size 128g
     --ulimit memlock=-1
     --ulimit stack=67108864
-    --gpus all
+    --gpus "${docker_gpu_request}"
     -e CUDA_DEVICE_ORDER=PCI_BUS_ID
-    -e CUDA_VISIBLE_DEVICES="${GPU_IDS}"
     -v "${SGLANG_MODEL_MOUNT_SOURCE}:${SGLANG_MODEL_MOUNT}:ro"
     --entrypoint bash
     "${SGLANG_IMAGE}"
