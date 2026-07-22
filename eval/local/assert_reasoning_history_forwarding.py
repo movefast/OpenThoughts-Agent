@@ -23,6 +23,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--model", required=True)
     parser.add_argument("--model-info-json", required=True)
     parser.add_argument("--llm-call-kwargs-json", required=True)
+    parser.add_argument(
+        "--contract",
+        choices=("qwen36-preserved", "glm47-preserved"),
+        default="qwen36-preserved",
+    )
     parser.add_argument("--output", type=Path, required=True)
     return parser.parse_args()
 
@@ -65,7 +70,10 @@ def _chat_template_kwargs_from_debug(debug: dict[str, Any]) -> dict[str, Any]:
 
 
 def audit_second_request(
-    *, debug_path: Path, expected_reasoning: str
+    *,
+    debug_path: Path,
+    expected_reasoning: str,
+    contract: str = "qwen36-preserved",
 ) -> dict[str, Any]:
     if not expected_reasoning.strip():
         raise RuntimeError("first response reasoning is empty")
@@ -102,23 +110,37 @@ def audit_second_request(
         raise RuntimeError(
             "second API request must include enable_thinking=true"
         )
-    if chat_template_kwargs.get("preserve_thinking") is not True:
-        raise RuntimeError(
-            "second API request must include preserve_thinking=true"
-        )
+    if contract == "qwen36-preserved":
+        if chat_template_kwargs.get("preserve_thinking") is not True:
+            raise RuntimeError(
+                "second API request must include preserve_thinking=true"
+            )
+        expected_template_kwargs = {
+            "enable_thinking": True,
+            "preserve_thinking": True,
+        }
+    elif contract == "glm47-preserved":
+        if chat_template_kwargs.get("clear_thinking") is not False:
+            raise RuntimeError(
+                "second API request must include clear_thinking=false"
+            )
+        expected_template_kwargs = {
+            "enable_thinking": True,
+            "clear_thinking": False,
+        }
+    else:
+        raise ValueError(f"unsupported reasoning-history contract: {contract}")
 
     return {
         "matched": True,
+        "thinking_contract": contract,
         "message_count": len(messages),
         "assistant_history_count": len(assistant_history),
         "forwarded_reasoning_chars": len(forwarded[-1]),
         "forwarded_reasoning_sha256": hashlib.sha256(
             forwarded[-1].encode("utf-8")
         ).hexdigest(),
-        "chat_template_kwargs": {
-            "enable_thinking": True,
-            "preserve_thinking": True,
-        },
+        "chat_template_kwargs": expected_template_kwargs,
     }
 
 
@@ -128,6 +150,7 @@ async def run_probe(
     model: str,
     model_info: dict[str, Any],
     llm_call_kwargs: dict[str, Any],
+    contract: str,
     output: Path,
 ) -> dict[str, Any]:
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -169,12 +192,14 @@ async def run_probe(
     request_audit = audit_second_request(
         debug_path=round_two_debug,
         expected_reasoning=reasoning,
+        contract=contract,
     )
     result = {
         "schema_version": "reasoning_history_forwarding_audit_v1",
         "passes": True,
         "model": model,
         "api_base": api_base,
+        "thinking_contract": contract,
         "first_reasoning_nonempty": True,
         "first_reasoning_chars": len(reasoning),
         "first_reasoning_sha256": hashlib.sha256(
@@ -205,6 +230,7 @@ def main() -> int:
             model=args.model,
             model_info=model_info,
             llm_call_kwargs=call_kwargs,
+            contract=args.contract,
             output=args.output,
         )
     )

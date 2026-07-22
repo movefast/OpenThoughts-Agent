@@ -63,6 +63,10 @@ CHAT_TEMPLATE_PRESERVE_THINKING="${CHAT_TEMPLATE_PRESERVE_THINKING:-true}"
 FORWARD_REASONING_HISTORY="${FORWARD_REASONING_HISTORY:-false}"
 ASSERT_FORWARDED_REASONING_HISTORY="${ASSERT_FORWARDED_REASONING_HISTORY:-false}"
 REASONING_HISTORY_ASSERT_SCRIPT="${REASONING_HISTORY_ASSERT_SCRIPT:-${OPEN_THOUGHTS_ROOT}/eval/local/assert_reasoning_history_forwarding.py}"
+REASONING_HISTORY_CONTRACT="${REASONING_HISTORY_CONTRACT:-qwen36-preserved}"
+REASONING_MODEL_CONTRACT_PROFILE="${REASONING_MODEL_CONTRACT_PROFILE:-}"
+REASONING_MODEL_CONTRACT_ASSERT_SCRIPT="${REASONING_MODEL_CONTRACT_ASSERT_SCRIPT:-}"
+REASONING_CONTRACT_PROBE_ONLY="${REASONING_CONTRACT_PROBE_ONLY:-false}"
 LLM_CALL_KWARGS_JSON="${LLM_CALL_KWARGS_JSON:-}"
 if [[ -z "${LLM_CALL_KWARGS_JSON}" ]]; then
   if [[ "${CHAT_TEMPLATE_ENABLE_THINKING}" == "true" && "${CHAT_TEMPLATE_PRESERVE_THINKING}" == "true" ]]; then
@@ -152,6 +156,28 @@ if [[ "${ASSERT_FORWARDED_REASONING_HISTORY}" == "true" && "${FORWARD_REASONING_
   echo "ASSERT_FORWARDED_REASONING_HISTORY=true requires FORWARD_REASONING_HISTORY=true" >&2
   exit 2
 fi
+if [[ "${REASONING_HISTORY_CONTRACT}" != "qwen36-preserved" && "${REASONING_HISTORY_CONTRACT}" != "glm47-preserved" ]]; then
+  echo "REASONING_HISTORY_CONTRACT must be qwen36-preserved or glm47-preserved" >&2
+  exit 2
+fi
+if [[ -n "${REASONING_MODEL_CONTRACT_PROFILE}" && "${REASONING_MODEL_CONTRACT_PROFILE}" != "qwen36-preserved" && "${REASONING_MODEL_CONTRACT_PROFILE}" != "glm47-preserved" ]]; then
+  echo "REASONING_MODEL_CONTRACT_PROFILE must be empty, qwen36-preserved, or glm47-preserved" >&2
+  exit 2
+fi
+if [[ "${REASONING_CONTRACT_PROBE_ONLY}" != "true" && "${REASONING_CONTRACT_PROBE_ONLY}" != "false" ]]; then
+  echo "REASONING_CONTRACT_PROBE_ONLY must be true or false" >&2
+  exit 2
+fi
+if [[ "${REASONING_CONTRACT_PROBE_ONLY}" == "true" ]]; then
+  if [[ "${ASSERT_FORWARDED_REASONING_HISTORY}" != "true" ]]; then
+    echo "REASONING_CONTRACT_PROBE_ONLY=true requires ASSERT_FORWARDED_REASONING_HISTORY=true" >&2
+    exit 2
+  fi
+  if [[ -z "${REASONING_MODEL_CONTRACT_PROFILE}" ]]; then
+    echo "REASONING_CONTRACT_PROBE_ONLY=true requires REASONING_MODEL_CONTRACT_PROFILE" >&2
+    exit 2
+  fi
+fi
 if [[ -n "${EXPECTED_TASK_COUNT}" ]] && ! [[ "${EXPECTED_TASK_COUNT}" =~ ^[1-9][0-9]*$ ]]; then
   echo "EXPECTED_TASK_COUNT must be empty or a positive integer" >&2
   exit 2
@@ -210,6 +236,9 @@ export PROACTIVE_SUMMARIZATION_THRESHOLD TEMPERATURE TOP_P PRESENCE_PENALTY
 export TIMEOUT_MULTIPLIER AGENT_SETUP_TIMEOUT_MULTIPLIER AGENT_TIMEOUT_MULTIPLIER VERIFIER_TIMEOUT_MULTIPLIER
 export LLM_CALL_KWARGS_JSON VLLM_BIN CHAT_TEMPLATE_ENABLE_THINKING CHAT_TEMPLATE_PRESERVE_THINKING
 export FORWARD_REASONING_HISTORY ASSERT_FORWARDED_REASONING_HISTORY REASONING_HISTORY_ASSERT_SCRIPT
+export REASONING_HISTORY_CONTRACT REASONING_PARSER TOOL_CALL_PARSER
+export REASONING_MODEL_CONTRACT_PROFILE REASONING_MODEL_CONTRACT_ASSERT_SCRIPT
+export REASONING_CONTRACT_PROBE_ONLY
 export MAX_LORA_RANK
 export ALL_TASKS INCLUDE_TASKS TASK_FILE DATASET TASK_PATH EXPECTED_TASK_COUNT MODEL_INFO HARBOR_BIN HARBOR_SOURCE_ROOT PYTHON_BIN
 export HARBOR_DELETE_ENVIRONMENT
@@ -349,6 +378,12 @@ keys = [
     "FORWARD_REASONING_HISTORY",
     "ASSERT_FORWARDED_REASONING_HISTORY",
     "REASONING_HISTORY_ASSERT_SCRIPT",
+    "REASONING_HISTORY_CONTRACT",
+    "REASONING_MODEL_CONTRACT_PROFILE",
+    "REASONING_MODEL_CONTRACT_ASSERT_SCRIPT",
+    "REASONING_CONTRACT_PROBE_ONLY",
+    "REASONING_PARSER",
+    "TOOL_CALL_PARSER",
     "ALL_TASKS",
     "INCLUDE_TASKS",
     "TASK_FILE",
@@ -558,6 +593,8 @@ else
 fi
 echo "tasks: all=${ALL_TASKS} include='${INCLUDE_TASKS}' task_file='${TASK_FILE}'"
 echo "chat_template_enable_thinking=${CHAT_TEMPLATE_ENABLE_THINKING} preserve=${CHAT_TEMPLATE_PRESERVE_THINKING} forward_reasoning_history=${FORWARD_REASONING_HISTORY}"
+echo "reasoning_history_contract=${REASONING_HISTORY_CONTRACT} reasoning_parser=${REASONING_PARSER} tool_call_parser=${TOOL_CALL_PARSER}"
+echo "reasoning_model_contract_profile=${REASONING_MODEL_CONTRACT_PROFILE} probe_only=${REASONING_CONTRACT_PROBE_ONLY}"
 echo "harbor_delete_environment=${HARBOR_DELETE_ENVIRONMENT}"
 echo "============================================"
 
@@ -602,6 +639,9 @@ if [[ "${SERVING_BACKEND}" == "sglang" ]]; then
   )
   if [[ -n "${REASONING_PARSER}" ]]; then
     sglang_args+=(--reasoning-parser "${REASONING_PARSER}")
+  fi
+  if [[ -n "${TOOL_CALL_PARSER}" ]]; then
+    sglang_args+=(--tool-call-parser "${TOOL_CALL_PARSER}")
   fi
   if [[ "${LANGUAGE_MODEL_ONLY}" == "true" ]]; then
     sglang_args+=(--language-only)
@@ -749,7 +789,25 @@ if [[ "${ASSERT_FORWARDED_REASONING_HISTORY}" == "true" ]]; then
     --model "${SERVED_MODEL_NAME}" \
     --model-info-json "${MODEL_INFO}" \
     --llm-call-kwargs-json "${LLM_CALL_KWARGS_JSON}" \
+    --contract "${REASONING_HISTORY_CONTRACT}" \
     --output "${RESULT_ROOT}/reasoning_history_forwarding_audit.json"
+fi
+
+if [[ -n "${REASONING_MODEL_CONTRACT_PROFILE}" ]]; then
+  if [[ ! -f "${REASONING_MODEL_CONTRACT_ASSERT_SCRIPT}" ]]; then
+    echo "reasoning-model contract assertion script does not exist: ${REASONING_MODEL_CONTRACT_ASSERT_SCRIPT}" >&2
+    exit 2
+  fi
+  "${PYTHON_BIN}" "${REASONING_MODEL_CONTRACT_ASSERT_SCRIPT}" \
+    --api-base "${API_BASE}" \
+    --model "${SERVED_MODEL_NAME}" \
+    --profile "${REASONING_MODEL_CONTRACT_PROFILE}" \
+    --output "${RESULT_ROOT}/reasoning_model_contract_audit.json"
+fi
+
+if [[ "${REASONING_CONTRACT_PROBE_ONLY}" == "true" ]]; then
+  echo "reasoning contract probes passed; skipping Harbor task execution"
+  exit 0
 fi
 
 DEFAULT_TASKS=(

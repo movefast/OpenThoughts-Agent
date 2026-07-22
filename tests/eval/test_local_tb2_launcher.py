@@ -261,6 +261,28 @@ def test_sglang_launcher_uses_full_checkpoint_without_lora_flags(
     assert "--lora-modules" not in command
 
 
+def test_sglang_launcher_passes_glm_reasoning_and_tool_parsers(
+    tmp_path: Path,
+) -> None:
+    result, argv = _run_launcher_with_fake_sglang(
+        tmp_path,
+        extra_env={
+            "REASONING_PARSER": "glm45",
+            "TOOL_CALL_PARSER": "glm47",
+            "REASONING_HISTORY_CONTRACT": "glm47-preserved",
+        },
+    )
+
+    assert result.returncode == 1
+    command = argv[-1]
+    assert "--reasoning-parser glm45" in command
+    assert "--tool-call-parser glm47" in command
+    manifest = json.loads((tmp_path / "result" / "run_manifest.json").read_text())
+    assert manifest["REASONING_PARSER"] == "glm45"
+    assert manifest["TOOL_CALL_PARSER"] == "glm47"
+    assert manifest["REASONING_HISTORY_CONTRACT"] == "glm47-preserved"
+
+
 def test_sglang_docker_uses_slurm_physical_gpu_allowlist(tmp_path: Path) -> None:
     result, argv = _run_launcher_with_fake_sglang(
         tmp_path,
@@ -531,3 +553,73 @@ def test_reasoning_history_flags_reject_non_boolean_values(tmp_path: Path) -> No
 
     assert result.returncode == 2
     assert "FORWARD_REASONING_HISTORY must be true or false" in result.stdout
+
+
+def test_reasoning_history_contract_rejects_unknown_profile(tmp_path: Path) -> None:
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    result = subprocess.run(
+        ["bash", str(LAUNCHER)],
+        cwd=REPO_ROOT,
+        env={
+            **os.environ,
+            "CHECKPOINT_PATH": str(checkpoint),
+            "REASONING_HISTORY_CONTRACT": "unknown",
+        },
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+
+    assert result.returncode == 2
+    assert "REASONING_HISTORY_CONTRACT must be" in result.stdout
+
+
+def test_reasoning_contract_probe_only_requires_both_audits(tmp_path: Path) -> None:
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    result = subprocess.run(
+        ["bash", str(LAUNCHER)],
+        cwd=REPO_ROOT,
+        env={
+            **os.environ,
+            "CHECKPOINT_PATH": str(checkpoint),
+            "REASONING_CONTRACT_PROBE_ONLY": "true",
+            "REASONING_MODEL_CONTRACT_PROFILE": "glm47-preserved",
+            "ASSERT_FORWARDED_REASONING_HISTORY": "false",
+        },
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+
+    assert result.returncode == 2
+    assert "requires ASSERT_FORWARDED_REASONING_HISTORY=true" in result.stdout
+
+
+def test_reasoning_model_contract_profile_rejects_unknown_value(
+    tmp_path: Path,
+) -> None:
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    result = subprocess.run(
+        ["bash", str(LAUNCHER)],
+        cwd=REPO_ROOT,
+        env={
+            **os.environ,
+            "CHECKPOINT_PATH": str(checkpoint),
+            "REASONING_MODEL_CONTRACT_PROFILE": "unknown",
+        },
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+
+    assert result.returncode == 2
+    assert "REASONING_MODEL_CONTRACT_PROFILE must be empty" in result.stdout
