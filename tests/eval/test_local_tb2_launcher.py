@@ -396,6 +396,44 @@ def test_harbor_lifecycle_is_explicit_and_cache_preserving_by_default() -> None:
     assert '"HARBOR_DELETE_ENVIRONMENT",' in launcher
 
 
+def test_harbor_extra_compose_is_optional_fail_closed_and_audited(
+    tmp_path: Path,
+) -> None:
+    launcher = LAUNCHER.read_text(encoding="utf-8")
+
+    assert (
+        'HARBOR_EXTRA_DOCKER_COMPOSE="${HARBOR_EXTRA_DOCKER_COMPOSE:-}"'
+        in launcher
+    )
+    assert (
+        'HARBOR_ENVIRONMENT_ARGS+=(\n'
+        '    --extra-docker-compose "${HARBOR_EXTRA_DOCKER_COMPOSE}"\n'
+        "  )"
+        in launcher
+    )
+    assert '"HARBOR_EXTRA_DOCKER_COMPOSE",' in launcher
+
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    result = subprocess.run(
+        ["bash", str(LAUNCHER)],
+        cwd=REPO_ROOT,
+        env={
+            **os.environ,
+            "CHECKPOINT_PATH": str(checkpoint),
+            "HARBOR_EXTRA_DOCKER_COMPOSE": str(tmp_path / "missing.yaml"),
+        },
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+
+    assert result.returncode == 2
+    assert "HARBOR_EXTRA_DOCKER_COMPOSE is not readable" in result.stdout
+
+
 def test_explicit_empty_dataset_is_preserved_for_local_task_path() -> None:
     launcher = LAUNCHER.read_text(encoding="utf-8")
 
